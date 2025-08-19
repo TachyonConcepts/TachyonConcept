@@ -1,6 +1,7 @@
 pub mod kernel_cmds;
 
-use io_uring::{Builder, IoUring, cqueue, squeue}; // The magic portal to kernel-space IO wizardry.
+use io_uring::{cqueue, squeue, Builder, IoUring};
+// The magic portal to kernel-space IO wizardry.
 use std::io;
 use tracing::info;
 
@@ -25,7 +26,7 @@ impl Uring {
             info!("    Uring SQPOLL idle: {}", sqpoll_idle);
             info!("    Uring SQPOLL affinity: {}", affinity);
             // Tell kernel how long to keep polling before taking a nap.
-            builder.setup_sqpoll(sqpoll_idle);
+            builder.setup_sqpoll(2000000);
             // Pin the polling thread to a specific CPU. So it doesn't wander off into bad cache land.
             builder.setup_sqpoll_cpu(affinity);
             // Prevent the ring from being inherited across fork().
@@ -36,6 +37,7 @@ impl Uring {
             // No lazy batching — just send it!
             builder.setup_submit_all();
         }
+        builder.setup_clamp();
         // Try to build the uring. If this fails, you probably forgot to sacrifice a goat to the kernel.
         let uring: IoUring<squeue::Entry, cqueue::Entry> = builder.build(size)?;
         Ok(Uring { uring })

@@ -11,7 +11,6 @@ use crate::library::{
     utils::{
         faf_helpers::attach_reuseport_cbpf,
         http::{parse_http_methods_paths, RequestEntry},
-        kernel::log_kernel_error,
         shift::shift_ub_inplace,
         trim::l_trim256,
     },
@@ -22,6 +21,7 @@ use lake::small_lake::SmallLake;
 use libc::ENOBUFS;
 use nano_clock::{nano_http_date, nano_timestamp, timestamp};
 use stable_vec::ExternStableVec;
+use std::time::{Duration, Instant};
 use std::{
     cell::Cell,
     io,
@@ -29,7 +29,8 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     thread,
 };
-use std::time::Duration;
+use std::hint::spin_loop;
+use std::thread::{sleep, yield_now};
 use tachyon_json::TachyonBuffer;
 use thread_priority::{ThreadBuilderExt, *};
 use tracing::{error, info, trace};
@@ -53,7 +54,6 @@ pub struct Server {
     uring_size: u32,
     sqpoll_enabled: bool,
     sqpoll_idle: u32,
-    realtime: bool,
     ub_kernel_dma: bool,
     // Internal
     client_fds: ExternStableVec<RawFd>,
@@ -62,17 +62,17 @@ pub struct Server {
     hot_json_buf: TachyonBuffer<100>,
     hot_data_lake: SmallLake<512>, // 230
 
+    has_response: bool,
+    last_response_time: i64,
     sync_now: bool,
     buffers: [[u8; BUFFER_SIZE]; BUFFERS_COUNT],
     released_buffers: Vec<u16>,
     client_out_buffers: ExternStableVec<SmallLake<DATA_LAKE_SIZE>>,
     hot_internal_cache: [u8; BUFFER_SIZE * 2],
     universal_counter: usize,
-    io_send_busy: bool,
     // Internal clock
     nano_clock: i64,
     clock: i64,
-    last_sync_time: i64,
     // RPS and Hz
     rps: u64,
     hz: u64,
@@ -216,7 +216,7 @@ impl Server {
             buffer_id: 0,
             uniq_id: INIT_REQUEST,
         }
-        .pack_user_data();
+            .pack_user_data();
         sq.push(&recv_multi(client_fd, user_data)).unwrap_or(());
         // Force the uring loop to flush to the kernel now.
         self.sync_now = true;
@@ -236,7 +236,6 @@ impl Server {
             trace!("Nothing to send");
             return Ok(());
         }
-        self.last_sync_time = self.nano_clock;
         // Collect all outgoing payloads and turn them into send entries.
         let mut entries: Vec<Entry> = Vec::with_capacity(100);
         for (client_id, data_lake) in self.client_out_buffers.iter_mut() {
@@ -254,7 +253,7 @@ impl Server {
                             buffer_id: 0,
                             uniq_id: 0xCCCu16,
                         }
-                        .pack_user_data(),
+                            .pack_user_data(),
                         fd,
                         &data_lake.buf[..data_lake.pos],
                         false,
@@ -270,10 +269,10 @@ impl Server {
         }
         if entries.len() > 0 {
             sq.push_multiple(&entries).unwrap();
-            self.io_send_busy = true;
         }
         // Mark the system as dirty — we’ll need to flush again soon.
         self.sync_now = true;
+        self.last_response_time = self.nano_clock;
         Ok(())
     }
 
@@ -335,8 +334,8 @@ impl Server {
                 }
             })
         })
-        .ok()
-        .flatten();
+            .ok()
+            .flatten();
 
         if buffer.is_none() {
             trace!(
@@ -467,6 +466,7 @@ impl Server {
         if self.released_buffers.len() == part as usize {
             self.release_buffers(sq, submitter)?;
         }
+        self.has_response = true;
         Ok(())
     }
     unsafe fn close_connection(&mut self, client_id: usize, force: bool) -> io::Result<()> {
@@ -607,6 +607,7 @@ impl Server {
         info!("Build Uring instance.");
         let mut uring: Uring =
             self.build_uring(self.uring_size, sqpoll_idle, affinity, self.sqpoll_enabled)?;
+        let ring_fd: RawFd = uring.uring.as_raw_fd();
         info!("Success. Split Uring.");
         let (submitter, mut sq, mut cq): (Submitter, SubmissionQueue, CompletionQueue) =
             uring.uring.split();
@@ -630,9 +631,20 @@ impl Server {
         let fds: [RawFd; 1024] = [-1; 1024];
         submitter.register_files(&fds)?;
         self.synced = 0;
+        let mut nano_sync = 0;
+        let mut date: [u8; 35] = [0; 35];
+
+        let mut cqes: [Option<cqueue::Entry>; 100000] = [const { None }; 100000];
+        let mut cqes_pos = 0;
+
         loop {
             self.nano_clock = nano_timestamp();
-            self.clock = timestamp();
+            let diff = self.nano_clock - nano_sync;
+            if diff >= (1 * 1000 * 1000 * 1000) {
+                self.clock = timestamp();
+                nano_sync = self.nano_clock;
+            }
+
             // Per-second metrics update
             if self.clock != self.synced {
                 self.rps = self._rps;
@@ -641,7 +653,6 @@ impl Server {
                 self._hz = 0;
                 self.synced = self.clock;
                 // Format timestamp, broadcast our existence
-                let mut date: [u8; 35] = [0; 35];
                 nano_http_date(&mut date, false);
                 self.date = date;
                 let conns = self.client_fds.iter().len() - 100; // forgive the arbitrary 100, it knows what it did
@@ -655,52 +666,33 @@ impl Server {
                     self.universal_counter
                 );
             }
-            // If no CQE yet, try to flush outbound sends
-            if cq.is_empty() {
-                self.wideband_send(&mut sq)?;
-            }
-            trace!("New runtime iteration");
-            // Sync SQ if we queued something in this loop
-            if self.sync_now {
-                trace!("SQ synchronization");
-                sq.sync();
-                self.sync_now = false;
-            } else {
-                trace!("Skip SQ synchronization");
-            }
-            // Sync CQ if it's still empty (just in case the kernel is feeling shy)
-            if cq.is_empty() {
-                cq.sync();
-            }
-            // Decide how we wake the kernel — gently or with a slap
 
-            // if self.io_send_busy || (!self.io_send_busy && cq.is_empty()) {
-            //     // Wait for at least one CQE – because we're lonely
-            //     submitter.submit_and_wait(1)?;
-            //     self.io_send_busy = false;
-            // } else {
-            //     // Fire and forget
-            //     submitter.submit()?;
-            // }
-
+            cq.sync();
             if cq.is_empty() {
                 submitter.submit_and_wait(1)?;
-                self.io_send_busy = false;
-            } else if sq.len() >= (sq.capacity() - 4) {
-                submitter.submit()?;
             }
 
-
-            self._hz += 1;
             // Process each gift the kernel brings us
             while let Some(cqe) = cq.next() {
-                trace!("New CQE: {:?}", cqe);
-                self.process_entry(cqe, &mut sq, &submitter)?;
+                cqes[cqes_pos] = Some(cqe);
+                cqes_pos += 1;
+            }
+            for pos in 0..cqes_pos {
+                self.process_entry(cqes[pos].take().unwrap(), &mut sq, &submitter)?;
                 self._hz += 1;
             }
-            // If we’re bored (0 RPS), clean up the kitchen
-            if self.rps == 0 {
-                self.release_buffers(&mut sq, &submitter)?;
+            cqes_pos = 0;
+
+            self._hz += 1;
+            let diff = self.nano_clock - self.last_response_time;
+            if self.has_response && diff >= 10000 {
+                self.wideband_send(&mut sq)?;
+                self.has_response = false;
+            }
+            if self.sync_now
+            {
+                sq.sync();
+                self.sync_now = false;
             }
         }
     }
@@ -714,7 +706,6 @@ impl Server {
             uring_size: DEFAULT_URING_SIZE,
             sqpoll_idle: DEFAULT_SQPOLL_IDLE,
             sqpoll_enabled: false,
-            realtime: false,
             ub_kernel_dma: false,
             client_fds: ExternStableVec::new(),
             date: [0u8; 35],
@@ -722,14 +713,14 @@ impl Server {
             hot_data_lake: SmallLake::<512>::build(),
             sync_now: true,
             buffers: [[0u8; BUFFER_SIZE]; BUFFERS_COUNT],
+            has_response: false,
             released_buffers: Vec::with_capacity(BUFFERS_COUNT),
             client_out_buffers: ExternStableVec::with_capacity(u16::MAX as usize),
             hot_internal_cache: [0u8; BUFFER_SIZE * 2],
-            io_send_busy: false,
             universal_counter: 0,
+            last_response_time: 0,
             nano_clock: unsafe { nano_timestamp() },
             clock: unsafe { timestamp() },
-            last_sync_time: 0,
             rps: 0,
             hz: 0,
             synced: 0,
@@ -772,15 +763,6 @@ impl Server {
         self
     }
     #[inline(always)]
-    pub fn get_realtime(&self) -> bool {
-        self.realtime
-    }
-    #[inline(always)]
-    pub fn set_realtime(&mut self, enabled: bool) -> &mut Self {
-        self.realtime = enabled;
-        self
-    }
-    #[inline(always)]
     pub fn get_ub_kernel_dma(&self) -> bool {
         self.ub_kernel_dma
     }
@@ -795,11 +777,6 @@ impl Server {
     }
 }
 pub fn run(server: Server) -> io::Result<()> {
-    // Check for mutually exclusive flags — UBDMA cannot run in RT-safe environments
-    if server.realtime && server.ub_kernel_dma {
-        unsafe { log_kernel_error("realtime and ub dma is incompatible.", "RT_DMA_CONFLICT") };
-        return Ok(());
-    }
     // Yell at the user if UBDMA is enabled (because that's what you do before summoning chaos)
     if server.ub_kernel_dma {
         error!("*******************************");
@@ -808,6 +785,9 @@ pub fn run(server: Server) -> io::Result<()> {
         error!("*******************************");
         thread::sleep(Duration::from_secs(5)); // Give the user time to regret
     }
+    
+    
+    
     // Spawn workers, bind to dedicated cores with max thread priority
     for thread in 0..server.get_workers() {
         let core_ids: Vec<CoreId> = core_affinity::get_core_ids().unwrap();

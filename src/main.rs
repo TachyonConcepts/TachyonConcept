@@ -29,8 +29,8 @@ fn bootstrap_logs() {
 
 const STATUS_SUCCESS: &[u8] = b"HTTP/1.1 200 OK\r\n";
 const STATUS_NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\n";
-const CONTENT_TYPE_TEXT: &[u8] = b"Content-Type: text/plain; charset=utf-8\r\n";
-const CONTENT_TYPE_JSON: &[u8] = b"Content-Type: application/json; charset=utf-8\r\n";
+const CONTENT_TYPE_TEXT: &[u8] = b"Content-Type: text/plain\r\n";
+const CONTENT_TYPE_JSON: &[u8] = b"Content-Type: application/json\r\n";
 const BASE_HEADERS: &[u8] = b"Server: Tachyon\r\n\
 Connection: keep-alive\r\n\
 Keep-Alive: timeout=5, max=1000\r\n\
@@ -80,7 +80,6 @@ fn main() {
         .set_sqpoll_enabled(false)
         .set_sqpoll_idle(0)
         .set_uring_size(4096)
-        .set_realtime(false)
         // .set_workers(1) // num_cpus::get() as u8 / 2
         .set_ub_kernel_dma(args().any(|arg| arg == "--ubdma"))
         .build();
