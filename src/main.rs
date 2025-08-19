@@ -31,7 +31,7 @@ const STATUS_SUCCESS: &[u8] = b"HTTP/1.1 200 OK\r\n";
 const STATUS_NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\n";
 const CONTENT_TYPE_TEXT: &[u8] = b"Content-Type: text/plain\r\n";
 const CONTENT_TYPE_JSON: &[u8] = b"Content-Type: application/json\r\n";
-const BASE_HEADERS: &[u8] = b"Server: Tachyon\r\n\r\n";
+const BASE_HEADERS: [u8; 19] = *b"Server: Tachyon\r\n\r\n";
 
 impl Server {
     pub unsafe fn handler<'a>(
@@ -59,12 +59,12 @@ impl Server {
         // Build tachyon data lake
         data_lake.write(status_line.as_ptr(), status_line.len());
         data_lake.write(ct.as_ptr(), ct.len());
-        data_lake.write(date.as_ptr(), date.len());
+        data_lake.write(date.as_ptr(), 35);
         data_lake.write(b"\r\n".as_ptr(), 2);
         data_lake.write(b"Content-Length: ".as_ptr(), 16);
         data_lake.write_num_str_fixed(body.len(), 2);
         data_lake.write(b"\r\n".as_ptr(), 2);
-        data_lake.write(BASE_HEADERS.as_ptr(), BASE_HEADERS.len());
+        data_lake.write(BASE_HEADERS.as_ptr(), 19);
         data_lake.write(body.as_ptr(), body.len());
         LakeTools::write_to(hot_cache.as_mut_ptr(), data_lake.as_ptr(), data_lake.len());
         data_lake.len()
