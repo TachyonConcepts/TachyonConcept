@@ -10,10 +10,25 @@ by undefined behavior. Then it grew up, and growing up made it faster.
 
 > *"It was never the UB. It was the engineering all along."*
 
-Local numbers, not TechEmpower's: i9-10900KF, loopback, TechEmpower's headers, plaintext pipelined 16 deep, busy-polling `wrk`.
-The desktop it runs on has other things to do, so nobody gets a quiet minute the others didn't: the servers race head to head.
-Both at once, one physical core (two hyperthreads) each, each with its own `wrk` on four more CPUs and its own network namespace,
-trading cores every round. The number is Tachyon's lead, median of ten rounds:
+Local numbers, not TechEmpower's: i9-10900KF, server on 4 CPUs (two cores, hyperthreads included), busy-polling `wrk` on 8 others,
+loopback, TechEmpower's headers, plaintext pipelined 16 deep. Millions of requests per second, best of 8 rounds, everyone once
+a round in rotating order, because the desktop it ran on has other things to do and a bad run only ever means somebody else
+needed the CPU:
+
+| Test      | Connections | Tachyon   | faf   | libreactor | pico.v | viltrum |
+|-----------|-------------|-----------|-------|------------|--------|---------|
+| plaintext | 16          | **8.23**  | 6.64  | 6.04       | 5.76   | 3.80    |
+| plaintext | 64          | **10.37** | 9.89  | 9.32       | 8.67   | 4.92    |
+| plaintext | 256         | **10.63** | 10.42 | 9.43       | 8.60   | 4.91    |
+| plaintext | 1024        | **7.25**  | 6.83  | 5.46       | 4.74   | 3.30    |
+| json      | 16          | **0.80**  | —     | 0.73       | 0.67   | 0.63    |
+| json      | 64          | **0.82**  | —     | 0.72       | 0.65   | 0.65    |
+
+Four server CPUs, so 16 connections here is what TechEmpower's 256 is for its 56 threads, and 1024 is its 16384.
+
+Best of 8 on a busy desktop is still a lottery, just with better odds. So they also raced head to head: two servers at once,
+one core (two hyperthreads) each, each with its own `wrk` on four more CPUs and its own network namespace, trading cores
+every round. Half the CPUs, so half the connections. Tachyon's lead, median of ten rounds:
 
 | Test      | Connections | vs faf   | vs libreactor | vs pico.v | vs viltrum |
 |-----------|-------------|----------|---------------|-----------|------------|
@@ -24,12 +39,11 @@ trading cores every round. The number is Tachyon's lead, median of ten rounds:
 | json      | 8           | —        | **+13%**      | **+22%**  | **+35%**   |
 | json      | 32          | —        | **+11%**      | **+20%**  | **+23%**   |
 
-Two hyperthreads and 8 connections is about what TechEmpower's 256 is per thread on its 56, and 512 is its 16384.
-For scale: one core of Tachyon answers 3.5 to 5 million plaintext requests a second, depending on how busy the desktop was
-that minute, and 400 to 480 thousand `/json`.
+Past a hundred connections a core, everybody is mostly waiting on the kernel's TCP stack and on `wrk`, so the gaps shrink.
+They don't flip.
 
-The faf example has no `/json`. Its threads pin themselves to CPUs 0..N, so for the race they pin to the CPUs they're given
-instead. Nothing else changed. faf used to keep the 1024 row. It's 3% behind now, and 3% is a lead.
+The faf example has no `/json`. Its threads pin themselves to CPUs 0..N, so in the head-to-head they pin to the CPUs they're
+given instead. Nothing else changed. faf used to keep the 1024 row. Not anymore.
 
 ### Stability?
 Stable Rust 1.100.1, pinned. No nightly, no `#![feature]`.
