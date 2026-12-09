@@ -1,755 +1,86 @@
 use crate::library::{
-    network::socket_helpers::prepare_incoming_socket,
     server_internals::{
-        ServerInternal, UserData, BUFFER_REGISTER_CODE, CODE_ACCEPT, INIT_REQUEST,
-        POLL_EVENT, REQ_RESP_OFFSET,
+        OP_ACCEPT, OP_CLOSE, OP_RECV, OP_SEND, OP_SHUTDOWN, build_listener, pack, unpack,
     },
     uring::{
-        kernel_cmds::{accept_multi, poll_add, provide_buffer, recv_multi, send},
-        Uring,
+        self,
+        buf_ring::BufRing,
+        kernel_cmds::{self, BUF_GROUP, accept_multi, close, recv_multi, send, shutdown},
     },
     utils::{
         faf_helpers::attach_reuseport_cbpf,
-        http::{parse_http_methods_paths, RequestEntry},
-        shift::shift_ub_inplace,
-        trim::l_trim256,
+        http::{self, Parsed},
     },
 };
+use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 use core_affinity::CoreId;
-use io_uring::{cqueue, squeue::Entry, CompletionQueue, SubmissionQueue, Submitter};
-use lake::small_lake::SmallLake;
-use libc::ENOBUFS;
-use nano_clock::{nano_http_date, nano_timestamp, timestamp};
-use stable_vec::ExternStableVec;
-use std::time::{Duration, Instant};
+use io_uring::{SubmissionQueue, Submitter, cqueue, squeue::Entry};
+use nano_clock::{nano_http_date, timestamp};
 use std::{
-    cell::Cell,
     io,
     net::TcpListener,
     os::fd::{AsRawFd, RawFd},
     thread,
+    time::Duration,
 };
-use std::hint::spin_loop;
-use std::thread::{sleep, yield_now};
-use tachyon_json::TachyonBuffer;
-use thread_priority::{ThreadBuilderExt, *};
-use tracing::{error, info, trace};
+use thread_priority::{ThreadBuilderExt, ThreadPriority};
+use tracing::{error, info, warn};
 
-pub(crate) const BUFFER_SIZE: usize = 7168; // 6272 7168
-const BUFFERS_COUNT: usize = 1024;
+/// One receive buffer. Sixteen pipelined TechEmpower requests weigh about 2.7 KB.
+const BUF_SIZE: usize = 4096;
+/// Receive buffers per worker. They come back right after their bytes are parsed,
+/// so this only has to cover one trip through the ring, and fewer of them stay
+/// in cache. 64 already runs dry now and then, 128 almost never. `TACHYON_BUFS`
+/// overrides it.
+const BUF_COUNT: u16 = 128;
+/// Responses piled up for one connection. A client that keeps asking and never
+/// reads gets cut off here instead of eating all the memory.
+const MAX_OUT: usize = 16 << 20;
+/// The most connections one worker will hold, if the open file limit agrees.
+const MAX_CONNS: u32 = 65536;
 const DEFAULT_URING_SIZE: u32 = 4096;
-const DEFAULT_ACCEPT_MULTIPLICATOR: u8 = 16;
-const DEFAULT_SQPOLL_IDLE: u32 = 5000;
-const DATA_LAKE_SIZE: usize = BUFFER_SIZE * 3; // 4100
+/// How long a worker with nothing to do watches for new work before it goes to
+/// sleep, in `pause`s. Some 30-60 µs. Waking a sleeping thread costs whoever
+/// brings the packet, and at a handful of connections per core that is most
+/// of the bill. `TACHYON_SPIN` overrides it, 0 turns it off.
+const SPIN: u32 = 2000;
 
-thread_local! {
-    static CURRENT_KERNEL_BUF: Cell<*const u8> = Cell::<*const u8>::new(std::ptr::null());
-}
+/// The date header, "Date: Wed, 09 Dec 2026 07:26:36 GMT", without the line break.
+pub type Date = [u8; 35];
+
+/// What answers the requests: method, path, the date header, and where the
+/// response goes.
+pub trait Handler: Fn(&[u8], &[u8], &Date, &mut Vec<u8>) + Copy + Send + 'static {}
+impl<T: Fn(&[u8], &[u8], &Date, &mut Vec<u8>) + Copy + Send + 'static> Handler for T {}
 
 #[derive(Clone)]
 pub struct Server {
-    // Public config
     addr: &'static str,
-    workers: u8,
+    workers: usize,
     uring_size: u32,
-    sqpoll_enabled: bool,
-    sqpoll_idle: u32,
-    ub_kernel_dma: bool,
-    // Internal
-    client_fds: ExternStableVec<RawFd>,
-
-    pub(crate) date: [u8; 35],
-    hot_json_buf: TachyonBuffer<100>,
-    hot_data_lake: SmallLake<512>, // 230
-
-    has_response: bool,
-    last_response_time: i64,
-    sync_now: bool,
-    buffers: [[u8; BUFFER_SIZE]; BUFFERS_COUNT],
-    released_buffers: Vec<u16>,
-    client_out_buffers: ExternStableVec<SmallLake<DATA_LAKE_SIZE>>,
-    hot_internal_cache: [u8; BUFFER_SIZE * 2],
-    universal_counter: usize,
-    // Internal clock
-    nano_clock: i64,
-    clock: i64,
-    // RPS and Hz
-    rps: u64,
-    hz: u64,
-    synced: i64,
-    _rps: u64,
-    _hz: u64,
-    //Device
-    _mac: String,
-    _pci: String,
 }
-impl ServerInternal for Server {}
-unsafe impl Send for Server {}
-// Server engine / internal methods
+
 impl Server {
-    /// # Safety:
-    /// This function dances with the kernel using raw pointers and unholy rituals.
-    /// It assumes that `self.buffers` are properly allocated and aligned.
-    /// Call it only if you know what you're doing — or have accepted your fate.
-    unsafe fn register_buffers(
-        &mut self,
-        sq: &mut SubmissionQueue,
-        submitter: &Submitter,
-    ) -> io::Result<()> {
-        trace!("Registering buffers");
-        // Prepare the kernel offering plate: N buffer registration requests
-        let rqs: [Entry; BUFFERS_COUNT] = std::array::from_fn(|i| {
-            trace!("    Registering buffer {} ({} bytes)", i, BUFFER_SIZE);
-            let ptr: *mut u8 = self.buffers[i].as_mut_ptr();
-            // Give the kernel a chunk of our soul (and memory)
-            provide_buffer(ptr, i as u16, BUFFER_SIZE as i32)
-        });
-        trace!(
-            "Total reserved {} bytes for kernel",
-            BUFFER_SIZE * BUFFERS_COUNT
-        );
-        trace!("Send to kernel...");
-        // Retry loop in case kernel isn't feeling cooperative today
-        loop {
-            match sq.push_multiple(rqs.as_slice()) {
-                Ok(_) => break,
-                Err(err) => {
-                    error!("Push buffers failed: {}", err);
-                }
-            }
-        }
-        // Sync SQE state to the kernel
-        sq.sync();
-        // Block until all buffers are acknowledged by the Great Ring
-        submitter.submit_and_wait(BUFFERS_COUNT)?;
-        trace!("Buffers successfully registered in kernel");
-        Ok(())
-    }
-
-    /// # Safety:
-    /// Returns previously kernel-owned buffers back to the altar,
-    /// so they can once again serve as humble vessels for incoming packets.
-    /// If you mess this up — the kernel *will* remember.
-    unsafe fn release_buffers(
-        &mut self,
-        sq: &mut SubmissionQueue,
-        submitter: &Submitter,
-    ) -> io::Result<()> {
-        if self.released_buffers.len() == 0 {
-            return Ok(());
-        }
-        trace!("Return buffers");
-        submitter.submit()?;
-        let mut rqs: Vec<Entry> = Vec::with_capacity(self.released_buffers.len());
-        for id in self.released_buffers.iter() {
-            trace!("    Return buffer {} ({} bytes)", id, BUFFER_SIZE);
-            let ptr: *mut u8 = self.buffers[*id as usize].as_mut_ptr();
-            rqs.push(provide_buffer(ptr, *id, BUFFER_SIZE as i32));
-        }
-        trace!("Send to kernel...");
-        // Spam the kernel until it finally takes our offering
-        loop {
-            match sq.push_multiple(rqs.as_slice()) {
-                Ok(_) => break,
-                Err(err) => {
-                    error!("Push buffers failed: {}", err);
-                }
-            }
-        }
-        // Let the kernel know we’re done submitting. For now.
-        sq.sync();
-        // Block until the kernel acknowledges every last byte
-        submitter.submit_and_wait(self.released_buffers.len())?;
-        trace!("Buffers successfully registered in kernel");
-        // The sacrifice is complete. Purge all traces.
-        self.released_buffers.clear();
-        Ok(())
-    }
-
-    /// Accept the chosen one. Or just another socket.
-    ///
-    /// This function is called when the kernel delivers us a shiny new client via `accept`.
-    /// We take it lovingly, log it, set up the housewarming (recv and poll), and send it off
-    /// into the cruel world of io_uring.
-    ///
-    /// UBDMA twist:
-    /// If we’re in “dark magic mode” (ub_kernel_dma), we pre-arm a `POLL_ADD` right after accepting,
-    /// because we’re not going to wait for boring `recv` completions like civilized people.
-    /// We want to look directly into the kernel’s soul — or at least its socket buffer.
-    ///
-    /// Note: We also store the client’s output buffer (we’ll need it later to scream responses back).
-    unsafe fn process_entry_accept(
-        &mut self,
-        sq: &mut SubmissionQueue,
-        result: i32,
-    ) -> io::Result<()> {
-        trace!("Accept request");
-        let client_fd: i32 = result;
-        if client_fd <= 0 {
-            // Client tried to connect, kernel said "nope".
-            error!("Connection accept error on FD:{client_fd}");
-            return Ok(());
-        }
-        // Prep the client socket — disable Nagle, make it raw and fast and angry.
-        prepare_incoming_socket(client_fd);
-        // Store the file descriptor and assign it a logical ID (our own personal client index).
-        let client_fd_id = self.client_fds.push(client_fd);
-        // Allocate a per-client outgoing buffer. We don’t write yet, but it’s good to be ready.
-        self.client_out_buffers
-            .insert(client_fd_id, SmallLake::<DATA_LAKE_SIZE>::build());
-        trace!("Receive new accept on FD:{client_fd}. Connection ID: {client_fd_id}");
-        // If UBDMA is enabled — we go turbo mode.
-        // Instead of waiting for recv to finish, we slap a poll here and later just read the buffer directly.
-        if self.ub_kernel_dma {
-            let client_poll_flag = UserData {
-                client_id: client_fd_id as u32,
-                buffer_id: 0,
-                uniq_id: POLL_EVENT,
-            };
-            let poll: Entry = poll_add(client_fd, client_poll_flag.pack_user_data());
-            sq.push(&poll).unwrap_or(()); // If this fails, we pretend nothing happened. YOLO.
-            sq.sync(); // Let kernel know we’re serious about this poll.
-        }
-        // Schedule initial recv (multi-shot, of course — we’re not cavepeople).
-        let user_data: u64 = UserData {
-            client_id: client_fd_id as u32,
-            buffer_id: 0,
-            uniq_id: INIT_REQUEST,
-        }
-            .pack_user_data();
-        sq.push(&recv_multi(client_fd, user_data)).unwrap_or(());
-        // Force the uring loop to flush to the kernel now.
-        self.sync_now = true;
-        Ok(())
-    }
-
-    /// The sacred wideband_send() ritual
-    ///
-    /// This function handles outgoing data like a postal worker on five shots of espresso.
-    /// It loops through every client with something to say and throws their packets at the kernel
-    /// as fast as it dares — or until the RPS gods say “chill”.
-    unsafe fn wideband_send(&mut self, sq: &mut SubmissionQueue) -> io::Result<()> {
-        trace!("Call wideband send");
-        // Are we sending data to anyone, or just talking to ourselves again?
-        let used_out_buffers_len = self.client_out_buffers.iter().len();
-        if used_out_buffers_len == 0 {
-            trace!("Nothing to send");
-            return Ok(());
-        }
-        // Collect all outgoing payloads and turn them into send entries.
-        let mut entries: Vec<Entry> = Vec::with_capacity(100);
-        for (client_id, data_lake) in self.client_out_buffers.iter_mut() {
-            if data_lake.len() == 0 {
-                continue;
-            }
-            // Do we still know this client? Or did it rage-quit the universe?
-            match self.client_fds.get(client_id) {
-                Some(fd) => {
-                    let fd: RawFd = *fd;
-                    // Build the sacred send entry.
-                    let send_entry: Entry = send(
-                        UserData {
-                            client_id: client_id as u32,
-                            buffer_id: 0,
-                            uniq_id: 0xCCCu16,
-                        }
-                            .pack_user_data(),
-                        fd,
-                        &data_lake.buf[..data_lake.pos],
-                        false,
-                    );
-                    entries.push(send_entry);
-                }
-                None => {
-                    error!("Buffer {} not found!", client_id);
-                    continue;
-                }
-            };
-            data_lake.reset_pos();
-        }
-        if entries.len() > 0 {
-            sq.push_multiple(&entries).unwrap();
-        }
-        // Mark the system as dirty — we’ll need to flush again soon.
-        self.sync_now = true;
-        self.last_response_time = self.nano_clock;
-        Ok(())
-    }
-
-    /// Welcome to UBDMA mode: Undefined Behavior Direct Memory Access.
-    ///
-    /// This is not your grandmother’s networking server. This is an
-    /// unapologetic, high-throughput berserker mode where the only
-    /// concern is *how much* can be processed, *how fast*, and to hell
-    /// with the rules.
-    ///
-    /// In the civilized world, `io_uring` wants us to wait politely for a `recv`
-    /// to complete. We call `provide_buffers`, wait for a POLL event,
-    /// then issue a proper `recv` and parse the resulting buffer like law-abiding citizens.
-    ///
-    /// But not here.
-    ///
-    /// In UBDMA mode, we don't wait. As soon as POLL says “ready,”
-    /// we brute-force our way straight into the last known buffer
-    /// *before the kernel even finishes writing to it*. We copy whatever
-    /// half-written black magic we find, perform a quick `shift()` to
-    /// make room for new garbage, and if what we grabbed looks vaguely
-    /// like an HTTP request — *we run with it*.
-    ///
-    /// This is raw, degenerate optimism. This is reading memory
-    /// during a DMA write and pretending that’s fine.
-    ///
-    /// If it crashes? Who cares.
-    /// If the request is broken? We throw it away.
-    /// If we accidentally parse a cat as a GET request? Welcome to UBDMA.
-    ///
-    /// This mode is useful only when you're chasing **absurd RPS numbers**,
-    /// where a few broken requests are acceptable sacrifices to the throughput gods.
-    ///
-    /// If you're still reading this and thinking “that’s a bad idea” — yes, it is.
-    /// That’s the point.
-    ///
-    ///        ☠ UBDMA ☠
-    ///     ———————————————
-    ///     |    DANGER!     |
-    ///     | Entering land |
-    ///     |  of segfaults  |
-    ///     |   and demons   |
-    ///     ———————————————
-    ///           (╯°□°）╯︵ ┻━┻
-    /// In conclusion: this works *only* because io_uring gives you dangerous freedom.
-    /// It's not documented behavior. It’s just behavior. You saw the light turn green — so you stepped on the gas while the bus was still turning.
-    unsafe fn ubdma(&mut self, client: UserData) -> io::Result<()> {
-        trace!("Enter EB-DMA");
-        // We begin our descent into madness. First, identify the chosen victim.
-        let cid: usize = client.client_id as usize;
-
-        let buffer: Option<&[u8]> = std::panic::catch_unwind(|| {
-            CURRENT_KERNEL_BUF.with(|cell| {
-                let ptr = cell.get();
-                if ptr.is_null() {
-                    None
-                } else {
-                    Some(unsafe { std::slice::from_raw_parts(ptr, BUFFER_SIZE) })
-                }
-            })
-        })
-            .ok()
-            .flatten();
-
-        if buffer.is_none() {
-            trace!(
-                "Skipping request: kernel buffer is unavailable (thread exit or not initialized)"
-            );
-            return Ok(());
-        }
-        let buffer = buffer.unwrap();
-        // Try to make sense of the data inside while it’s still twitching. Extract HTTP requests.
-        let buffer: &[u8] = l_trim256(buffer);
-        let requests: ([RequestEntry; 50], usize) = parse_http_methods_paths(&buffer);
-        // Hypothetically useful FDs (e.g. if we needed to set priority for latecomers).
-        let useful: Vec<RawFd> = Vec::with_capacity(requests.1.saturating_sub(5) * DATA_LAKE_SIZE);
-        // If we’re not busy, boost the client's priority — might be real traffic!
-        if useful.capacity() == 0 {
-            trace!("Incr priority for {}", client.client_id);
-            let cfid: Option<&RawFd> = self.client_fds.get(cid);
-            if cfid.is_some() {
-                // let tos: libc::c_int = 0xB8;
-                // setsockopt(
-                //     cfid.unwrap().as_raw_fd(),
-                //     IPPROTO_IP,
-                //     IP_TOS,
-                //     &tos as *const _ as *const _,
-                //     size_of_val(&tos) as _,
-                // );
-            }
-            return Ok(());
-        }
-        // Just in case the client ran off before we could send the punchline.
-        let cbstate: Option<&mut SmallLake<DATA_LAKE_SIZE>> = self.client_out_buffers.get_mut(cid);
-        if cbstate.is_none() {
-            error!("Client buffer not found. Client disconnected?");
-            return Ok(());
-        }
-        // If there's already data pending — someone else beat us to the chaos.
-        let client_buffer: &mut SmallLake<DATA_LAKE_SIZE> = cbstate.unwrap();
-        if client_buffer.len() != 0 {
-            trace!("Some request already processed. Skip.");
-            return Ok(());
-        }
-        // We're in! Kernel has placed fresh bytes in the buffer. Now we taste the forbidden entropy.
-        trace!("Catch! Kernel post new data");
-        let mut total_len: usize = 0;
-        for index in 0..requests.1 {
-            self._rps += 1;
-            let request: &RequestEntry = requests.0.get(index).unwrap();
-            let len: usize = Self::handler(
-                request.0,
-                request.1,
-                &self.date,
-                &mut self.hot_internal_cache[total_len..],
-                &mut self.hot_json_buf,
-                &mut self.hot_data_lake,
-            );
-            // println!("{}", String::from_utf8_lossy(&self.hot_internal_cache));
-            total_len += len;
-        }
-        // And now... PUSH! Like the buffer owes us money.
-        let hot_slice = &self.hot_internal_cache[..total_len];
-        client_buffer.write(hot_slice.as_ptr(), hot_slice.len());
-        // We notify the outer loop that things have happened. Dark things.
-
-        self.sync_now = true;
-        Ok(())
-    }
-    unsafe fn request_reply(
-        &mut self,
-        flags: u32,
-        user_data: UserData,
-        sq: &mut SubmissionQueue,
-        result: i32,
-        submitter: &Submitter,
-    ) -> io::Result<()> {
-        // Extract buffer ID from upper 16 bits of flags. Not suspicious at all.
-        let buf_id: u16 = (flags >> 16) as u16;
-        let cid: usize = user_data.client_id as usize;
-        // Sanity check: if result > buffer size, something has gone *very* wrong. Likely aliens.
-        if result > BUFFER_SIZE as i32 {
-            error!("Incorrect packet length > {}", BUFFER_SIZE);
-            return Ok(());
-        }
-        // Safely borrow the unholy slab of bytes the kernel just dumped on us.
-        let buffer: &[u8] = &self.buffers[buf_id as usize][..result as usize];
-
-        CURRENT_KERNEL_BUF.with(|cell| {
-            cell.set(buffer.as_ptr());
-        });
-
-        trace!("New message incoming. Len: {}", buffer.len());
-        // Attempt to extract structured requests from the raw chaos.
-        let requests: ([RequestEntry; 50], usize) = parse_http_methods_paths(buffer);
-        // Begin preparing a response. Fast-path for success and not-so-fast for "not found".
-        let mut total_len: usize = 0;
-        for index in 0..requests.1 {
-            self._rps += 1;
-            let request: &RequestEntry = requests.0.get(index).unwrap();
-            let len: usize = Self::handler(
-                request.0,
-                request.1,
-                &self.date,
-                &mut self.hot_internal_cache[total_len..],
-                &mut self.hot_json_buf,
-                &mut self.hot_data_lake,
-            );
-            // println!("{}", String::from_utf8_lossy(&self.hot_internal_cache));
-            total_len += len;
-        }
-        // Fire the prepared response payload into the client's output buffer.
-        let hot_slice: &[u8] = &self.hot_internal_cache[..total_len];
-        let client_buffer: &mut SmallLake<DATA_LAKE_SIZE> =
-            self.client_out_buffers.get_unchecked_mut(cid);
-        client_buffer.write(hot_slice.as_ptr(), hot_slice.len());
-        // Flag for sync: this shall be pushed soon.
-        self.sync_now = true;
-        // Return buffer to "available" list. Just not yet — batching is everything.
-        self.released_buffers.push(buf_id);
-        // And now, the cursed part:
-        if self.ub_kernel_dma {
-            // Check the byte at the tail of the buffer. If it’s 0, assume "safe to shift".
-            let buf: &mut [u8; BUFFER_SIZE] = &mut self.buffers[buf_id as usize];
-            if buf[BUFFER_SIZE - 1] == 0 {
-                shift_ub_inplace(buf, result as usize);
-            }
-        }
-        // If we’ve hoarded enough buffers, release the Kraken.
-        let part: f64 = BUFFERS_COUNT as f64 / 1.5;
-        if self.released_buffers.len() == part as usize {
-            self.release_buffers(sq, submitter)?;
-        }
-        self.has_response = true;
-        Ok(())
-    }
-    unsafe fn close_connection(&mut self, client_id: usize, force: bool) -> io::Result<()> {
-        // Let the logs know this poor soul is being disconnected.
-        trace!("FD closed for client ID: {client_id}");
-        // Default to a cursed value. If we use this, something has gone terribly wrong.
-        let mut cfd: RawFd = 0xFF;
-        if !force {
-            // If not forced, we’re just politely checking whether the client still exists.
-            let fd: Option<RawFd> = self.client_fds.get(client_id).cloned();
-            if let Some(fd) = fd {
-                cfd = fd;
-            }
-        } else {
-            // Emergency disconnect. No questions asked.
-            trace!("Closing connection with ID {} FORCED", client_id);
-            // Yank the file descriptor from the pool of the living.
-            if let Some(fd) = self.client_fds.remove(client_id) {
-                cfd = fd;
-            }
-            // Also delete their precious outbound buffer. We’re done being nice.
-            self.client_out_buffers.remove(client_id);
-        }
-        // If someone tries to close STDIN — we say no. Even if we're wild, we're not *that* wild.
-        if cfd == 0 {
-            error!("Attempt to close STDIN FD!!! Permission Denied!");
-            return Ok(());
-        }
-        // Perform the sacred syscall ritual. RIP, file descriptor.
-        libc::close(cfd);
-        Ok(())
-    }
-    unsafe fn process_entry_response(
-        &mut self,
-        user_data: u64,
-        result: i32,
-        flags: u32,
-        sq: &mut SubmissionQueue,
-        submitter: &Submitter,
-    ) -> io::Result<()> {
-        // Extract the mysterious metadata packed in u64 (client ID, buffer ID, uniq op)
-        let user: UserData = UserData::unpack_user_data(user_data);
-        let client_id: usize = user.client_id as usize;
-
-        // If the kernel gives us nothing or says "bad fd" — pretend we didn’t see anything.
-        if result == -libc::EAGAIN || result == -libc::EBADF {
-            return Ok(());
-        }
-
-        // Classic out-of-buffers panic. Don’t scream — just free some memory and pray.
-        if result == -ENOBUFS {
-            error!("Buffers end! Server feel bad :((((");
-            self.release_buffers(sq, submitter)?;
-            return Ok(());
-        }
-
-        // When the kernel says -32 for reasons unknown to mankind (usually timeout), we shrug.
-        if result == -32 {
-            return Ok(());
-        }
-
-        // Gracefully close connection if result is 0 (client closed) and it’s not a send op.
-        // Or if the kernel hits us with a connection reset slap.
-        if result == 0 && user.uniq_id != 0xCCC || result == -libc::ECONNRESET {
-            trace!("Close CONN {} on client {} RESET", result, client_id);
-            self.close_connection(client_id, true)?;
-            return Ok(());
-        }
-
-        // Any other error is logged and ignored like a good soldier ignoring chaos.
-        if result < 0 {
-            error!("Received negative result from kernel: {result}");
-            return Ok(());
-        }
-
-        // If this is a poll event and we are in UBDMA mode... we go off-script.
-        if user.uniq_id == POLL_EVENT && self.ub_kernel_dma {
-            self.ubdma(user)?;
-            return Ok(());
-        }
-
-        // If the result came from a send operation, do nothing. We don’t celebrate sending.
-        if user.uniq_id == 0xCCC {
-            return Ok(());
-        }
-
-        // Otherwise, process the actual request and build a majestic reply.
-        if result > 0 {
-            self.request_reply(flags, user, sq, result, submitter)?;
-        }
-        Ok(())
-    }
-    unsafe fn process_entry(
-        &mut self,
-        cqe: cqueue::Entry,
-        mut sq: &mut SubmissionQueue,
-        submitter: &Submitter,
-    ) -> io::Result<()> {
-        // Unpack the sacred scrolls from the Completion Queue Entry.
-        let user_data: u64 = cqe.user_data();
-        let result: i32 = cqe.result();
-        let flags: u32 = cqe.flags();
-        // A very boring but necessary special case: kernel acknowledged our buffer registration.
-        // Yay. Move along.
-        if user_data == BUFFER_REGISTER_CODE && result == 0 && flags == 0 {
-            trace!("Buffer registered in kernel");
-            return Ok(());
-        }
-        // Now for the exciting part: routing this mysterious event to its handler.
-        match user_data {
-            // The birth of a connection: someone dared to connect to us.
-            CODE_ACCEPT => self.process_entry_accept(&mut sq, result)?,
-            // The main pipeline: recv, poll, ubdma, send – everything that happens after connect.
-            user_data if user_data >= REQ_RESP_OFFSET => {
-                self.process_entry_response(user_data, result, flags, sq, submitter)?
-            }
-            // If you ended up here, either you’re debugging, hallucinating, or the kernel is.
-            _ => {
-                trace!("Unmapped user data: {user_data}");
-            }
-        };
-        Ok(())
-    }
-    fn reserve_writes_buffer(&mut self, reserve: usize) {
-        trace!("Reserve write buffer");
-        for _ in 0..reserve {
-            self.client_fds.push(0xFFFF);
-        }
-    }
-    unsafe fn sq_poll(
-        &mut self,
-        listener: TcpListener,
-        sqpoll_idle: u32,
-        affinity: u32,
-    ) -> io::Result<()> {
-        // Welcome to the beating heart of the reactor — aka the Kernel Summoning Loop™.
-        // Here we prep the altar, draw the circles (Uring, SQ, CQ), and start the sacred dance of syscalls.
-        info!("Build Uring instance.");
-        let mut uring: Uring =
-            self.build_uring(self.uring_size, sqpoll_idle, affinity, self.sqpoll_enabled)?;
-        let ring_fd: RawFd = uring.uring.as_raw_fd();
-        info!("Success. Split Uring.");
-        let (submitter, mut sq, mut cq): (Submitter, SubmissionQueue, CompletionQueue) =
-            uring.uring.split();
-        // Give the kernel its offering: a set of sacrificial buffers.
-        self.register_buffers(&mut sq, &submitter)?;
-        // Prepare the holy socket
-        let listener_fd: RawFd = listener.as_raw_fd();
-        attach_reuseport_cbpf(listener_fd as isize);
-        trace!("Listener fd: {listener_fd}");
-        info!("Start multi accept");
-        for i in 0..DEFAULT_ACCEPT_MULTIPLICATOR {
-            info!("    Start multi accept #{i}");
-            sq.push(&accept_multi(listener_fd)).unwrap(); // bless this socket with many accepts
-        }
-        info!("Submit all changes to kernel.");
-        submitter.submit()?; // hand everything over to the dark overlord
-        info!("Kernel ready");
-        // Pre-fill your outbound rocket launcher.
-        self.reserve_writes_buffer(100);
-        // Register dummy FDs — the kernel demands it. We comply. We always comply.
-        let fds: [RawFd; 1024] = [-1; 1024];
-        submitter.register_files(&fds)?;
-        self.synced = 0;
-        let mut nano_sync = 0;
-        let mut date: [u8; 35] = [0; 35];
-
-        let mut cqes: [Option<cqueue::Entry>; 100000] = [const { None }; 100000];
-        let mut cqes_pos = 0;
-
-        loop {
-            self.nano_clock = nano_timestamp();
-            let diff = self.nano_clock - nano_sync;
-            if diff >= (1 * 1000 * 1000 * 1000) {
-                self.clock = timestamp();
-                nano_sync = self.nano_clock;
-            }
-
-            // Per-second metrics update
-            if self.clock != self.synced {
-                self.rps = self._rps;
-                self.hz = self._hz;
-                self._rps = 0;
-                self._hz = 0;
-                self.synced = self.clock;
-                // Format timestamp, broadcast our existence
-                nano_http_date(&mut date, false);
-                self.date = date;
-                let conns = self.client_fds.iter().len() - 100; // forgive the arbitrary 100, it knows what it did
-                info!(
-                    "Server: RPS: {} kHz: {} CQ: {} SQ: {} CONNS: {} UC: {}",
-                    self.rps,
-                    self.hz / 1000,
-                    cq.len(),
-                    sq.len(),
-                    conns,
-                    self.universal_counter
-                );
-            }
-
-            cq.sync();
-            if cq.is_empty() {
-                submitter.submit_and_wait(1)?;
-            }
-
-            // Process each gift the kernel brings us
-            while let Some(cqe) = cq.next() {
-                cqes[cqes_pos] = Some(cqe);
-                cqes_pos += 1;
-            }
-            for pos in 0..cqes_pos {
-                self.process_entry(cqes[pos].take().unwrap(), &mut sq, &submitter)?;
-                self._hz += 1;
-            }
-            cqes_pos = 0;
-
-            self._hz += 1;
-            let diff = self.nano_clock - self.last_response_time;
-            if self.has_response && diff >= 10000 {
-                self.wideband_send(&mut sq)?;
-                self.has_response = false;
-            }
-            if self.sync_now
-            {
-                sq.sync();
-                self.sync_now = false;
-            }
-        }
-    }
-}
-// Public server endpoints
-impl Server {
+    /// One worker per CPU we're allowed on, or `TACHYON_WORKERS` of them.
     pub fn new(addr: &'static str) -> Server {
+        let workers = std::env::var("TACHYON_WORKERS")
+            .ok()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or_else(num_cpus::get)
+            .max(1);
         Server {
             addr,
-            workers: num_cpus::get().max(1) as u8,
+            workers,
             uring_size: DEFAULT_URING_SIZE,
-            sqpoll_idle: DEFAULT_SQPOLL_IDLE,
-            sqpoll_enabled: false,
-            ub_kernel_dma: false,
-            client_fds: ExternStableVec::new(),
-            date: [0u8; 35],
-            hot_json_buf: TachyonBuffer::<100>::default(),
-            hot_data_lake: SmallLake::<512>::build(),
-            sync_now: true,
-            buffers: [[0u8; BUFFER_SIZE]; BUFFERS_COUNT],
-            has_response: false,
-            released_buffers: Vec::with_capacity(BUFFERS_COUNT),
-            client_out_buffers: ExternStableVec::with_capacity(u16::MAX as usize),
-            hot_internal_cache: [0u8; BUFFER_SIZE * 2],
-            universal_counter: 0,
-            last_response_time: 0,
-            nano_clock: unsafe { nano_timestamp() },
-            clock: unsafe { timestamp() },
-            rps: 0,
-            hz: 0,
-            synced: 0,
-            _rps: 0,
-            _hz: 0,
-            _mac: String::default(),
-            _pci: String::default(),
         }
     }
     #[inline(always)]
-    pub fn get_sqpoll_idle(&self) -> u32 {
-        self.sqpoll_idle
-    }
-    #[inline(always)]
-    pub fn get_workers(&self) -> u8 {
+    pub fn get_workers(&self) -> usize {
         self.workers
     }
     #[inline(always)]
-    pub fn set_workers(&mut self, workers: u8) -> &mut Self {
-        self.workers = workers;
-        self
-    }
-    #[inline(always)]
-    pub fn get_sqpoll_enabled(&self) -> bool {
-        self.sqpoll_enabled
-    }
-    #[inline(always)]
-    pub fn set_sqpoll_enabled(&mut self, enabled: bool) -> &mut Self {
-        self.sqpoll_enabled = enabled;
+    pub fn set_workers(&mut self, workers: usize) -> &mut Self {
+        self.workers = workers.max(1);
         self
     }
     #[inline(always)]
@@ -758,62 +89,42 @@ impl Server {
         self
     }
     #[inline(always)]
-    pub fn set_sqpoll_idle(&mut self, sqpoll_idle: u32) -> &mut Self {
-        self.sqpoll_idle = sqpoll_idle;
-        self
-    }
-    #[inline(always)]
-    pub fn get_ub_kernel_dma(&self) -> bool {
-        self.ub_kernel_dma
-    }
-    #[inline(always)]
-    pub fn set_ub_kernel_dma(&mut self, enabled: bool) -> &mut Self {
-        self.ub_kernel_dma = enabled;
-        self
-    }
-    #[inline(always)]
     pub fn build(&mut self) -> Self {
         self.clone()
     }
 }
-pub fn run(server: Server) -> io::Result<()> {
-    // Yell at the user if UBDMA is enabled (because that's what you do before summoning chaos)
-    if server.ub_kernel_dma {
-        error!("*******************************");
-        error!("* Server work in UNSAFE mode! *");
-        error!("* !! This mode based on UB !! *");
-        error!("*******************************");
-        thread::sleep(Duration::from_secs(5)); // Give the user time to regret
-    }
-    
-    
-    
-    // Spawn workers, bind to dedicated cores with max thread priority
-    for thread in 0..server.get_workers() {
-        let core_ids: Vec<CoreId> = core_affinity::get_core_ids().unwrap();
-        info!("Thread {} starting", thread);
-        let server = server.clone(); // yes, cloning entire server per-thread
+
+pub fn run<H: Handler>(server: Server, handler: H) -> io::Result<()> {
+    let cores: Vec<CoreId> = core_affinity::get_core_ids().unwrap_or_default();
+    // Every listener first, in order, so listener i is index i in the reuseport
+    // group. The filter below sends a connection to the listener whose index is
+    // the CPU that took its packet, and worker i sits on CPU i. The packet, the
+    // socket and the worker all end up on one core.
+    let listeners = (0..server.workers)
+        .map(|_| build_listener(server.addr))
+        .collect::<io::Result<Vec<TcpListener>>>()?;
+    attach_reuseport_cbpf(listeners[0].as_raw_fd() as isize);
+    info!(
+        "Listening on {} with {} workers",
+        server.addr, server.workers
+    );
+    for (i, listener) in listeners.into_iter().enumerate() {
+        let core = (!cores.is_empty()).then(|| cores[i % cores.len()]);
+        let uring_size = server.uring_size;
         thread::Builder::new()
-            .name(format!("Tachyon-{}", thread)) // Tachyon — fast, radioactive, and very real
-            .stack_size(BUFFER_SIZE * BUFFERS_COUNT * 10) // big boy stack for big boy packets
-            .spawn_with_priority(ThreadPriority::Max, move |_| unsafe {
-                let res = core_affinity::set_for_current(core_ids[thread as usize]);
-                if !res {
+            .name(format!("Tachyon-{i}")) // Tachyon — fast, radioactive, and very real
+            .stack_size(8 << 20)
+            .spawn_with_priority(ThreadPriority::Max, move |_| {
+                if let Some(core) = core
+                    && !core_affinity::set_for_current(core)
+                {
                     error!("Failed to set core affinity");
-                } else {
-                    info!(
-                        "Core {} set affinity to {:?}",
-                        thread, core_ids[thread as usize]
-                    );
                 }
                 // The thread lives forever, unless panic takes it to Valhalla
                 loop {
-                    info!("Creating server instance");
-                    let mut instance: Server = server.clone();
-                    info!("Creating base listener");
-                    let listener: TcpListener = instance.build_listener(instance.addr).unwrap();
-                    if let Err(e) = instance.sq_poll(listener, server.sqpoll_idle, thread as u32) {
+                    if let Err(e) = unsafe { work(listener.as_raw_fd(), uring_size, handler) } {
                         error!("worker error: {e}");
+                        thread::sleep(Duration::from_secs(1));
                     }
                 }
             })?;
@@ -821,5 +132,571 @@ pub fn run(server: Server) -> io::Result<()> {
     // Main thread parks itself like a good coordinator
     loop {
         thread::park();
+    }
+}
+
+/// Everything a receive looks at sits in the first cache line. By the time a
+/// connection speaks again the kernel has long since washed it out of L1.
+#[derive(Default)]
+#[repr(C, align(64))]
+struct Conn {
+    /// The start of a request whose end is still on the wire.
+    partial: Vec<u8>,
+    /// Responses waiting for the next send.
+    out: Vec<u8>,
+    /// How much of `inflight` is gone.
+    sent: u32,
+    open: bool,
+    recv_armed: bool,
+    sending: bool,
+    closing: bool,
+    dirty: bool,
+    /// Responses the kernel is sending right now. Hands off until it's done.
+    inflight: Vec<u8>,
+}
+
+impl Conn {
+    /// Answers every whole request in `data`. `false` means the client sent
+    /// garbage and we're done talking.
+    #[inline(always)]
+    unsafe fn feed<H: Handler>(
+        &mut self,
+        data: &[u8],
+        date: &Date,
+        handler: H,
+        served: &mut u64,
+    ) -> bool {
+        feed(
+            &mut self.partial,
+            &mut self.out,
+            data,
+            date,
+            handler,
+            served,
+        )
+    }
+
+    fn reset(&mut self) {
+        // Keep the memory for the next tenant, unless the last one was a hoarder.
+        for v in [&mut self.out, &mut self.inflight, &mut self.partial] {
+            v.clear();
+            if v.capacity() > 1 << 16 {
+                *v = Vec::new();
+            }
+        }
+        self.sent = 0;
+        self.open = false;
+        self.recv_armed = false;
+        self.sending = false;
+        self.closing = false;
+        self.dirty = false;
+    }
+}
+
+/// Answers every whole request in `data`, with whatever was left over last time
+/// in front of it. Leftovers go back to `partial`. `false` means garbage.
+#[inline(always)]
+unsafe fn feed<H: Handler>(
+    partial: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    data: &[u8],
+    date: &Date,
+    handler: H,
+    served: &mut u64,
+) -> bool {
+    if partial.is_empty() {
+        let Some(used) = serve(data, out, date, handler, served) else {
+            return false;
+        };
+        if used < data.len() {
+            partial.extend_from_slice(&data[used..]);
+        }
+        return true;
+    }
+    partial.extend_from_slice(data);
+    let Some(used) = serve(partial, out, date, handler, served) else {
+        return false;
+    };
+    if used == partial.len() {
+        partial.clear();
+    } else {
+        partial.drain(..used);
+    }
+    partial.len() <= http::MAX_HEAD + http::MAX_BODY
+}
+
+/// Answers the requests at the start of `buf` and says how many bytes they took.
+#[inline(always)]
+unsafe fn serve<H: Handler>(
+    buf: &[u8],
+    out: &mut Vec<u8>,
+    date: &Date,
+    handler: H,
+    served: &mut u64,
+) -> Option<usize> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        match http::parse(buf.get_unchecked(pos..)) {
+            Parsed::Request(method, path, len) => {
+                handler(method, path, date, out);
+                pos += len;
+                *served += 1;
+            }
+            Parsed::Partial => break,
+            Parsed::Bad => return None,
+        }
+    }
+    Some(pos)
+}
+
+struct Worker<H> {
+    handler: H,
+    listener: RawFd,
+    /// Connections live in the ring's file table (`true`) or are plain descriptors.
+    fixed: bool,
+    /// Answer with a plain `send` straight out of `scratch` right after parsing.
+    /// The ring only gets what the socket won't take.
+    direct: bool,
+    conns: Vec<Conn>,
+    /// Where direct answers are written. One buffer for everybody, so it stays in L1.
+    scratch: Vec<u8>,
+    /// Connections with something to send, each once.
+    dirty: Vec<u32>,
+    bufs: BufRing,
+    date: Date,
+    second: i64,
+    live: usize,
+    // RPS and Hz
+    served: u64,
+    loops: u64,
+    /// Receives that found the buffer ring empty.
+    starved: u64,
+}
+
+/// Pushes an SQE, making room first if the queue is full.
+#[inline(always)]
+unsafe fn push(sq: &mut SubmissionQueue, submitter: &Submitter, entry: &Entry) {
+    while sq.push(entry).is_err() {
+        sq.sync();
+        if let Err(e) = submitter.submit() {
+            warn!("submit failed while making room: {e}");
+        }
+        sq.sync();
+    }
+}
+
+/// One worker: one ring, one listener, one core, no locks, no sharing.
+unsafe fn work<H: Handler>(listener: RawFd, uring_size: u32, handler: H) -> io::Result<()> {
+    let mode = std::env::var("TACHYON_RING").unwrap_or_else(|_| "defer".into());
+    // Direct unless asked otherwise: one hot buffer beats a buffer per connection
+    // as soon as there are a few hundred of them.
+    let direct = std::env::var("TACHYON_SEND").map_or(true, |v| v != "ring");
+    // A direct send needs a real file descriptor.
+    let fixed = !direct && std::env::var("TACHYON_FIXED").map_or(true, |v| v != "0");
+    let uring_size = std::env::var("TACHYON_ENTRIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(uring_size);
+    let (mut ring, kind) = uring::build(uring_size, &mode)?;
+    let (submitter, mut sq, mut cq) = ring.split();
+    let mut limit: libc::rlimit = std::mem::zeroed();
+    libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+    let slots = MAX_CONNS
+        .min(limit.rlim_cur.min(u32::MAX as u64) as u32)
+        .max(64);
+    if fixed {
+        submitter.register_files_sparse(slots)?;
+    }
+    let buf_count = std::env::var("TACHYON_BUFS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(BUF_COUNT);
+    let bufs = BufRing::new(&submitter, BUF_GROUP, buf_count, BUF_SIZE)?;
+    // Without the task run flag there is nothing to watch.
+    let spin = if uring::raises_taskrun_flag(kind) {
+        std::env::var("TACHYON_SPIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(SPIN)
+    } else {
+        0
+    };
+    info!("Ring ready: {kind}, {slots} connection slots, fixed files: {fixed}, spin: {spin}");
+
+    let mut w = Worker {
+        handler,
+        listener,
+        fixed,
+        direct,
+        conns: Vec::new(),
+        scratch: Vec::with_capacity(1 << 16),
+        dirty: Vec::with_capacity(1024),
+        bufs,
+        date: [0; 35],
+        second: 0,
+        live: 0,
+        served: 0,
+        loops: 0,
+        starved: 0,
+    };
+    w.tick();
+    push(
+        &mut sq,
+        &submitter,
+        &accept_multi(listener, fixed, pack(OP_ACCEPT, 0)),
+    );
+    loop {
+        w.flush(&mut sq, &submitter);
+        w.bufs.publish();
+        sq.sync();
+        if spin != 0 && sq.is_empty() {
+            // Nothing to hand in. Watch for work a little before asking to sleep.
+            let mut n = spin;
+            while n != 0 && !sq.taskrun() {
+                core::hint::spin_loop();
+                n -= 1;
+            }
+        }
+        cq.sync();
+        if let Err(e) = submitter.submit_and_wait(1) {
+            match e.raw_os_error() {
+                Some(libc::EINTR) | Some(libc::EAGAIN) | Some(libc::EBUSY) => {}
+                _ => return Err(e),
+            }
+        }
+        w.loops += 1;
+        w.tick();
+        cq.sync();
+        let mut next = cq.next();
+        while let Some(cqe) = next {
+            // Start pulling in the next one's memory while this one is busy.
+            next = cq.next();
+            if let Some(n) = &next {
+                w.prefetch(n.user_data(), n.flags());
+            }
+            w.complete(
+                cqe.user_data(),
+                cqe.result(),
+                cqe.flags(),
+                &mut sq,
+                &submitter,
+            );
+        }
+    }
+}
+
+impl<H: Handler> Worker<H> {
+    /// Once a second: a new date header and a line in the log.
+    #[inline(always)]
+    unsafe fn tick(&mut self) {
+        let now = timestamp();
+        if now == self.second {
+            return;
+        }
+        self.second = now;
+        nano_http_date(&mut self.date, false);
+        if self.served != 0 {
+            info!(
+                "Server: RPS: {} kHz: {} CONNS: {} STARVED: {}",
+                self.served,
+                self.loops / 1000,
+                self.live,
+                self.starved
+            );
+        }
+        self.served = 0;
+        self.loops = 0;
+        self.starved = 0;
+    }
+
+    /// Hands every connection with fresh responses to the kernel.
+    #[inline(always)]
+    unsafe fn flush(&mut self, sq: &mut SubmissionQueue, submitter: &Submitter) {
+        for k in 0..self.dirty.len() {
+            let idx = *self.dirty.get_unchecked(k);
+            let c = self.conns.get_unchecked_mut(idx as usize);
+            c.dirty = false;
+            if c.sending || c.closing || c.out.is_empty() {
+                continue;
+            }
+            // The full buffer goes to the kernel, the empty one takes the next responses.
+            std::mem::swap(&mut c.out, &mut c.inflight);
+            c.sent = 0;
+            c.sending = true;
+            push(
+                sq,
+                submitter,
+                &send(
+                    kernel_cmds::Conn(idx, self.fixed),
+                    c.inflight.as_ptr(),
+                    c.inflight.len() as u32,
+                    pack(OP_SEND, idx),
+                ),
+            );
+        }
+        self.dirty.clear();
+    }
+
+    #[inline(always)]
+    unsafe fn mark_dirty(&mut self, idx: u32) {
+        let c = self.conns.get_unchecked_mut(idx as usize);
+        if !c.dirty && !c.out.is_empty() {
+            c.dirty = true;
+            self.dirty.push(idx);
+        }
+    }
+
+    /// Asks for the connection and the received bytes of a completion that is
+    /// up next. Both are cold by now and a miss costs more than the parse.
+    #[inline(always)]
+    unsafe fn prefetch(&self, user_data: u64, flags: u32) {
+        let (op, idx) = unpack(user_data);
+        if op != OP_RECV {
+            return;
+        }
+        if (idx as usize) < self.conns.len() {
+            _mm_prefetch::<_MM_HINT_T0>(self.conns.as_ptr().add(idx as usize).cast());
+        }
+        if let Some(bid) = cqueue::buffer_select(flags) {
+            let p = self.bufs.buf(bid).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(p);
+            _mm_prefetch::<_MM_HINT_T0>(p.add(64));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(128));
+            _mm_prefetch::<_MM_HINT_T0>(p.add(192));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn complete(
+        &mut self,
+        user_data: u64,
+        result: i32,
+        flags: u32,
+        sq: &mut SubmissionQueue,
+        submitter: &Submitter,
+    ) {
+        let (op, idx) = unpack(user_data);
+        match op {
+            OP_RECV => self.on_recv(idx, result, flags, sq, submitter),
+            OP_SEND => self.on_send(idx, result, sq, submitter),
+            OP_ACCEPT => self.on_accept(result, flags, sq, submitter),
+            // Only failures come back for these. The connection is on its way out anyway.
+            OP_SHUTDOWN | OP_CLOSE => {}
+            _ => warn!("Unmapped user data: {user_data:#x}"),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn on_recv(
+        &mut self,
+        idx: u32,
+        result: i32,
+        flags: u32,
+        sq: &mut SubmissionQueue,
+        submitter: &Submitter,
+    ) {
+        let more = cqueue::more(flags);
+        if result > 0 {
+            let bid = cqueue::buffer_select(flags).unwrap_unchecked();
+            let data = core::slice::from_raw_parts(self.bufs.buf(bid), result as usize);
+            let handler = self.handler;
+            let c = self.conns.get_unchecked_mut(idx as usize);
+            if self.direct && !c.closing && !c.sending && c.out.is_empty() {
+                // Nothing queued ahead of us: answer into the hot scratch buffer
+                // and hand it to the socket right here.
+                let out = &mut self.scratch;
+                out.clear();
+                let ok = feed(
+                    &mut c.partial,
+                    out,
+                    data,
+                    &self.date,
+                    handler,
+                    &mut self.served,
+                );
+                self.bufs.give_back(bid);
+                if !ok {
+                    self.abort(idx, sq, submitter);
+                } else if !out.is_empty() {
+                    self.send_now(idx, sq, submitter);
+                }
+            } else {
+                let ok = c.closing
+                    || (c.feed(data, &self.date, handler, &mut self.served)
+                        && c.out.len() <= MAX_OUT);
+                self.bufs.give_back(bid);
+                if !ok {
+                    self.abort(idx, sq, submitter);
+                } else {
+                    self.mark_dirty(idx);
+                }
+            }
+            if !more {
+                self.rearm(idx, sq, submitter);
+            }
+            return;
+        }
+        if result == -libc::ENOBUFS {
+            // Out of buffers for a moment. They're back by the time this goes in.
+            self.starved += 1;
+            if !more {
+                self.rearm(idx, sq, submitter);
+            }
+            return;
+        }
+        // Zero is goodbye, anything negative is a rude goodbye. Either way the
+        // receive is over.
+        self.conns.get_unchecked_mut(idx as usize).recv_armed = more;
+        self.abort(idx, sq, submitter);
+    }
+
+    /// Sends the scratch buffer right away, the way the ancestors did.
+    /// Whatever the socket won't take waits in the connection for the ring.
+    #[inline(always)]
+    unsafe fn send_now(&mut self, idx: u32, sq: &mut SubmissionQueue, submitter: &Submitter) {
+        let out = &self.scratch;
+        let n = libc::send(
+            idx as RawFd,
+            out.as_ptr().cast(),
+            out.len(),
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        );
+        if n as usize == out.len() {
+            return;
+        }
+        let c = self.conns.get_unchecked_mut(idx as usize);
+        if n >= 0 {
+            c.out.extend_from_slice(out.get_unchecked(n as usize..));
+        } else if *libc::__errno_location() == libc::EAGAIN {
+            c.out.extend_from_slice(out);
+        } else {
+            self.abort(idx, sq, submitter);
+            return;
+        }
+        self.mark_dirty(idx);
+    }
+
+    #[inline(always)]
+    unsafe fn rearm(&mut self, idx: u32, sq: &mut SubmissionQueue, submitter: &Submitter) {
+        let c = self.conns.get_unchecked_mut(idx as usize);
+        if c.closing {
+            c.recv_armed = false;
+            self.maybe_close(idx, sq, submitter);
+        } else {
+            push(
+                sq,
+                submitter,
+                &recv_multi(kernel_cmds::Conn(idx, self.fixed), pack(OP_RECV, idx)),
+            );
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn on_send(
+        &mut self,
+        idx: u32,
+        result: i32,
+        sq: &mut SubmissionQueue,
+        submitter: &Submitter,
+    ) {
+        let c = self.conns.get_unchecked_mut(idx as usize);
+        if result <= 0 {
+            c.sending = false;
+            c.inflight.clear();
+            self.abort(idx, sq, submitter);
+            return;
+        }
+        c.sent += result as u32;
+        if (c.sent as usize) < c.inflight.len() {
+            // The socket took a bite, not the whole thing. Feed it the rest.
+            let rest = c.inflight.len() - c.sent as usize;
+            let at = c.inflight.as_ptr().add(c.sent as usize);
+            push(
+                sq,
+                submitter,
+                &send(
+                    kernel_cmds::Conn(idx, self.fixed),
+                    at,
+                    rest as u32,
+                    pack(OP_SEND, idx),
+                ),
+            );
+            return;
+        }
+        c.sending = false;
+        c.inflight.clear();
+        if c.closing {
+            self.maybe_close(idx, sq, submitter);
+        } else {
+            self.mark_dirty(idx);
+        }
+    }
+
+    #[cold]
+    unsafe fn on_accept(
+        &mut self,
+        result: i32,
+        flags: u32,
+        sq: &mut SubmissionQueue,
+        submitter: &Submitter,
+    ) {
+        if result >= 0 {
+            let idx = result as u32;
+            if self.conns.len() <= idx as usize {
+                self.conns.resize_with(idx as usize + 1, Conn::default);
+            }
+            let c = self.conns.get_unchecked_mut(idx as usize);
+            c.reset();
+            c.open = true;
+            c.recv_armed = true;
+            self.live += 1;
+            push(
+                sq,
+                submitter,
+                &recv_multi(kernel_cmds::Conn(idx, self.fixed), pack(OP_RECV, idx)),
+            );
+        } else {
+            warn!("Accept failed: {}", io::Error::from_raw_os_error(-result));
+        }
+        if !cqueue::more(flags) {
+            push(
+                sq,
+                submitter,
+                &accept_multi(self.listener, self.fixed, pack(OP_ACCEPT, 0)),
+            );
+        }
+    }
+
+    /// Done with this connection. It closes once nothing is in flight.
+    #[cold]
+    unsafe fn abort(&mut self, idx: u32, sq: &mut SubmissionQueue, submitter: &Submitter) {
+        let c = self.conns.get_unchecked_mut(idx as usize);
+        if !c.closing {
+            c.closing = true;
+            if c.recv_armed {
+                // Ends the receive, and its completion brings us back here to close.
+                push(
+                    sq,
+                    submitter,
+                    &shutdown(kernel_cmds::Conn(idx, self.fixed), pack(OP_SHUTDOWN, idx)),
+                );
+            }
+        }
+        self.maybe_close(idx, sq, submitter);
+    }
+
+    #[cold]
+    unsafe fn maybe_close(&mut self, idx: u32, sq: &mut SubmissionQueue, submitter: &Submitter) {
+        let c = self.conns.get_unchecked_mut(idx as usize);
+        if c.open && c.closing && !c.sending && !c.recv_armed {
+            // Perform the sacred syscall ritual. RIP, file descriptor.
+            c.reset();
+            self.live -= 1;
+            push(
+                sq,
+                submitter,
+                &close(kernel_cmds::Conn(idx, self.fixed), pack(OP_CLOSE, idx)),
+            );
+        }
     }
 }

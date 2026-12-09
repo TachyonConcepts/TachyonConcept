@@ -8,7 +8,6 @@
 !docker-compose.yaml
 !Dockerfile
 !run.sh
-!run_ub.sh
 !rust-toolchain.toml
 !sec.json
 !.cargo

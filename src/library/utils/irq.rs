@@ -147,7 +147,10 @@ fn pin_iface_queues(iface: &str, cpus: &[usize]) -> io::Result<usize> {
         if let Some((_, irq)) = irqs.iter().find(|(k, _)| *k == rx) {
             let smp = format!("/proc/irq/{}/smp_affinity", irq);
             write_str(&smp, &mask)?;
-            info!("Pinned rx-{:02} -> CPU {:02} (mask {}), IRQ {}", rx, cpu, mask, irq);
+            info!(
+                "Pinned rx-{:02} -> CPU {:02} (mask {}), IRQ {}",
+                rx, cpu, mask, irq
+            );
         } else {
             info!(
                 "Pinned rx-{:02} -> CPU {:02} (mask {}), IRQ not matched (driver naming differs)",
@@ -165,7 +168,10 @@ fn pin_iface_queues(iface: &str, cpus: &[usize]) -> io::Result<usize> {
         );
         info!(
             "Consider increasing queues: `ethtool -L {} combined {}` and RSS: `ethtool -X {} equal {}`",
-            iface, cpus.len(), iface, cpus.len()
+            iface,
+            cpus.len(),
+            iface,
+            cpus.len()
         );
     } else if rx_idxs.len() > cpus.len() {
         info!(
@@ -183,7 +189,10 @@ fn pin_iface_queues(iface: &str, cpus: &[usize]) -> io::Result<usize> {
 /// Returns how many RX queues were actually pinned (min(num_cpus, rx_queues)).
 pub fn pin_nic_to_first_cpus(num_cpus: usize) -> io::Result<usize> {
     if num_cpus == 0 {
-        return Err(io::Error::new(ErrorKind::InvalidInput, "num_cpus must be > 0"));
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "num_cpus must be > 0",
+        ));
     }
     let iface = default_iface_v4()?;
     // Build the target CPU list (0..num_cpus-1). Customize mapping here if needed.
