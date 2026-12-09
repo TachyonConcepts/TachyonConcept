@@ -10,22 +10,26 @@ by undefined behavior. Then it grew up, and growing up made it faster.
 
 > *"It was never the UB. It was the engineering all along."*
 
-Local numbers, not TechEmpower's: i9-10900KF, server on 4 cores, busy-polling `wrk` on 8 others, loopback, TechEmpower's headers,
-plaintext pipelined 16 deep. Millions of requests per second, best of 5 runs, because the desktop it ran on has other things
-to do and a bad run only ever means somebody else needed the CPU:
+Local numbers, not TechEmpower's: i9-10900KF, loopback, TechEmpower's headers, plaintext pipelined 16 deep, busy-polling `wrk`.
+The desktop it runs on has other things to do, so nobody gets a quiet minute the others didn't: the servers race head to head.
+Both at once, one physical core (two hyperthreads) each, each with its own `wrk` on four more CPUs and its own network namespace,
+trading cores every round. The number is Tachyon's lead, median of ten rounds:
 
-| Test      | Connections | tachyon, new | faf      | tachyon, old |
-|-----------|-------------|--------------|----------|--------------|
-| plaintext | 16          | **9.10**     | 7.05     | 4.77         |
-| plaintext | 64          | **11.45**    | 11.02    | 9.65         |
-| plaintext | 256         | **10.69**    | 9.92     | 9.77         |
-| plaintext | 1024        | 6.74         | **6.89** | 5.41         |
-| json      | 16          | **0.90**     | —        | 0.11         |
-| json      | 64          | **1.05**     | —        | 0.93         |
+| Test      | Connections | vs faf   | vs libreactor | vs pico.v | vs viltrum |
+|-----------|-------------|----------|---------------|-----------|------------|
+| plaintext | 8           | **+41%** | **+49%**      | **+66%**  | **2.2×**   |
+| plaintext | 32          | **+9%**  | **+14%**      | **+26%**  | **2.1×**   |
+| plaintext | 128         | **+3%**  | **+18%**      | **+29%**  | **2.2×**   |
+| plaintext | 512         | **+3%**  | **+27%**      | **+43%**  | **2.3×**   |
+| json      | 8           | —        | **+13%**      | **+22%**  | **+35%**   |
+| json      | 32          | —        | **+11%**      | **+20%**  | **+23%**   |
 
-Four server cores, so 16 connections here is what TechEmpower's 256 is for its 56 threads, and 1024 is its 16384.
-The faf example has no `/json`. The old core stalls now and then at low concurrency, hence its 0.11.
-faf keeps the 1024 row by 2%. Noted.
+Two hyperthreads and 8 connections is about what TechEmpower's 256 is per thread on its 56, and 512 is its 16384.
+For scale: one core of Tachyon answers 3.5 to 5 million plaintext requests a second, depending on how busy the desktop was
+that minute, and 400 to 480 thousand `/json`.
+
+The faf example has no `/json`. Its threads pin themselves to CPUs 0..N, so for the race they pin to the CPUs they're given
+instead. Nothing else changed. faf used to keep the 1024 row. It's 3% behind now, and 3% is a lead.
 
 ### Stability?
 Stable Rust 1.100.1, pinned. No nightly, no `#![feature]`.
@@ -45,8 +49,13 @@ Stable Rust 1.100.1, pinned. No nightly, no `#![feature]`.
 
 - One io_uring per core: multishot accept, multishot receive into a ring of provided buffers.
 - Answers leave with a plain `send` out of one hot buffer per worker. A buffer per connection looked clever until there were a few hundred of them.
+  Batching every send through the ring looked clever too, and lost 5%. A system call is cheaper than an SQE here. We checked twice.
+- Every worker has a file table of its own, so the kernel finds a socket without touching a shared reference count.
+- 32 receive buffers per worker, not 128. The kernel hands out 20 completions a trip; every buffer past that just goes cold.
+- The parser reads the request line first, then looks for the blank line 32 bytes at a time.
 - While one completion is parsed, the next one's connection and bytes are already on their way into L1.
-- A worker that runs out of work spins on the ring's flag for a few dozen microseconds before it sleeps. Waking a thread up costs more than a request.
+- A worker that runs out of work spins on the ring's flag for a hundred microseconds before it sleeps. Waking a thread up costs more than a request.
+  The budget is time, not `pause`s: a `pause` takes 3 ns on one chip and 60 on the next, so every worker clocks its own first.
 - Requests split across packets, pipelining, POST bodies and plain garbage are all handled. The old core hung on a request cut in two. We don't talk about the old core.
 
 ---
@@ -88,7 +97,7 @@ There used to be some. The new core needed the cycles.
 
 ## 🏆 Disclaimer
 
-Tachyon is no longer a conceptual art piece. It builds on stable, survives garbage and wins five of the six rows above.
+Tachyon is no longer a conceptual art piece. It builds on stable, survives garbage and wins every row above, against everyone in it.
 Found something faster? Open an issue with numbers. We'll wait. Not long, though.
 
 ---
@@ -116,6 +125,6 @@ Knobs, all optional:
 | `TACHYON_SEND`    | `direct`  | `ring` sends everything through io_uring instead             |
 | `TACHYON_RING`    | `defer`   | `coop` or `plain` skip the newer ring setup flags            |
 | `TACHYON_FIXED`   | `1`       | `0` turns off registered files (only matters with `ring`)    |
-| `TACHYON_BUFS`    | `128`     | Receive buffers per worker, 4 KB each                        |
+| `TACHYON_BUFS`    | `32`      | Receive buffers per worker, 4 KB each                        |
 | `TACHYON_ENTRIES` | `4096`    | Submission queue size, the completion queue gets 8x          |
-| `TACHYON_SPIN`    | `2000`    | `pause`s to wait for work before sleeping, `0` to just sleep |
+| `TACHYON_SPIN`    | `100`     | Microseconds to wait for work before sleeping, `0` to sleep  |

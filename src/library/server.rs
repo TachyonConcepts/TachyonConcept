@@ -21,7 +21,7 @@ use std::{
     net::TcpListener,
     os::fd::{AsRawFd, RawFd},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thread_priority::{ThreadBuilderExt, ThreadPriority};
 use tracing::{error, info, warn};
@@ -29,10 +29,12 @@ use tracing::{error, info, warn};
 /// One receive buffer. Sixteen pipelined TechEmpower requests weigh about 2.7 KB.
 const BUF_SIZE: usize = 4096;
 /// Receive buffers per worker. They come back right after their bytes are parsed,
-/// so this only has to cover one trip through the ring, and fewer of them stay
-/// in cache. 64 already runs dry now and then, 128 almost never. `TACHYON_BUFS`
-/// overrides it.
-const BUF_COUNT: u16 = 128;
+/// so this only has to cover one trip into the kernel, which hands out at most
+/// 20 completions a trip since 6.13. Every buffer past that is just a buffer the
+/// kernel writes into cold: 128 of them were half a megabyte going round and
+/// round, never in cache when the next request landed. 16 runs dry, 32 never
+/// does. `TACHYON_BUFS` overrides it.
+const BUF_COUNT: u16 = 32;
 /// Responses piled up for one connection. A client that keeps asking and never
 /// reads gets cut off here instead of eating all the memory.
 const MAX_OUT: usize = 16 << 20;
@@ -40,10 +42,13 @@ const MAX_OUT: usize = 16 << 20;
 const MAX_CONNS: u32 = 65536;
 const DEFAULT_URING_SIZE: u32 = 4096;
 /// How long a worker with nothing to do watches for new work before it goes to
-/// sleep, in `pause`s. Some 30-60 µs. Waking a sleeping thread costs whoever
-/// brings the packet, and at a handful of connections per core that is most
-/// of the bill. `TACHYON_SPIN` overrides it, 0 turns it off.
-const SPIN: u32 = 2000;
+/// sleep, in microseconds. Waking a sleeping thread costs whoever brings the
+/// packet, and at a handful of connections per core that is most of the bill.
+/// Long enough for a trip over a real network and back. Counted in time, not
+/// in `pause`s: one `pause` is 3 ns on some chips and 60 on others, so each
+/// worker finds out what it is on its own machine first.
+/// `TACHYON_SPIN` overrides it, 0 turns it off.
+const SPIN_US: u64 = 100;
 
 /// The date header, "Date: Wed, 09 Dec 2026 07:26:36 GMT", without the line break.
 pub type Date = [u8; 35];
@@ -115,6 +120,12 @@ pub fn run<H: Handler>(server: Server, handler: H) -> io::Result<()> {
             .name(format!("Tachyon-{i}")) // Tachyon — fast, radioactive, and very real
             .stack_size(8 << 20)
             .spawn_with_priority(ThreadPriority::Max, move |_| {
+                // A file table of our own. With nobody to share it with, the
+                // kernel looks a descriptor up without taking a reference, so a
+                // send skips two atomics on a cold cache line.
+                if unsafe { libc::unshare(libc::CLONE_FILES) } != 0 {
+                    warn!("unshare(CLONE_FILES) failed: {}", io::Error::last_os_error());
+                }
                 if let Some(core) = core
                     && !core_affinity::set_for_current(core)
                 {
@@ -285,6 +296,22 @@ unsafe fn push(sq: &mut SubmissionQueue, submitter: &Submitter, entry: &Entry) {
     }
 }
 
+/// How many `pause`s make a microsecond on this machine. The best of three
+/// tries, in case the scheduler barges into one.
+fn pauses_per_us() -> u64 {
+    (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                core::hint::spin_loop();
+            }
+            10_000_000 / (start.elapsed().as_nanos() as u64).max(1)
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// One worker: one ring, one listener, one core, no locks, no sharing.
 unsafe fn work<H: Handler>(listener: RawFd, uring_size: u32, handler: H) -> io::Result<()> {
     let mode = std::env::var("TACHYON_RING").unwrap_or_else(|_| "defer".into());
@@ -317,11 +344,15 @@ unsafe fn work<H: Handler>(listener: RawFd, uring_size: u32, handler: H) -> io::
         std::env::var("TACHYON_SPIN")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(SPIN)
+            .unwrap_or(SPIN_US)
     } else {
         0
     };
-    info!("Ring ready: {kind}, {slots} connection slots, fixed files: {fixed}, spin: {spin}");
+    info!("Ring ready: {kind}, {slots} connection slots, fixed files: {fixed}, spin: {spin} µs");
+    let spin = match spin {
+        0 => 0,
+        us => us.saturating_mul(pauses_per_us()).min(u32::MAX as u64) as u32,
+    };
 
     let mut w = Worker {
         handler,
