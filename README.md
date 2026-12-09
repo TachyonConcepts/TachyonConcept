@@ -1,57 +1,14 @@
 # ⚡ Tachyon
 
-> A web server so fast it breaks causality... and the spec.
+> A web server so fast it breaks causality. Not the spec, though. Not anymore.
+
+An HTTP/1.1 server on io_uring, one ring per core, on stable Rust. It started as a nightly-only stunt held together
+by undefined behavior. Then it grew up, and growing up made it faster.
 
 ---
-## 🧪 Benchmark: Plaintext — or How I Learned to Stop Worrying and Love UB
+## 🏁 Benchmark: Plaintext — or How I Stopped Cheating and Kept Winning
 
-> *"It’s not a bug, it’s a feature. Also, it’s on fire."*
-
-| Framework              | RPS         | % of max | Comments                          |
-|------------------------|-------------|----------|-----------------------------------|
-| **tachyon-concept-ub** | 9,742,487   | 🏆 100%  | 🔥 Pure undefined behavior glory  |
-| **faf**                | 7,025,809   | 72.1%    | Tried to follow the rules… lost   |
-| **tachyon-concept**    | 6,020,793   | 61.8%    | Stable, safe, *boring*            |
-| **mrhttp**             | 5,926,138   | 60.8%    | Python?? In *this* economy?       |
-
-**`tachyon-concept-ub`** is what happens when you:
-- Ignore memory safety.
-- Abuse `unsafe`.
-- Pre-chew syscalls before the kernel even knows it needs them.
-- And write code your future self won’t recognize — because it’ll be corrupted in L1 cache.
-
----
-
-### Stability?  
-No.
-
-### Safety?  
-Absolutely not.
-
-### Speed?  
-**Terrifyingly yes.**
-
----
-
-> Benchmarks were done using proper hardware, proper testing, and improper software.  
-> No undefined behaviors were harmed during testing. Only encouraged.
-
-> ⚠️ Running UB mode for too long may summon Eldritch compiler errors and/or open TCP connections to Cthulhu.
-
----
-
-## 🧟 Reanimated
-
-TechEmpower tagged us `broken`. The old core only built on nightly, and nightly doesn't wait for anyone.
-So the core got torn out and rebuilt:
-
-- Stable Rust 1.100.1, pinned. No nightly, no `#![feature]`.
-- One io_uring per core: multishot accept, multishot receive into a ring of provided buffers.
-- Answers leave with a plain `send` out of one hot buffer per worker. A buffer per connection looked clever until there were a few hundred of them.
-- While one completion is parsed, the next one's connection and bytes are already on their way into L1.
-- A worker that runs out of work spins on the ring's flag for a few dozen microseconds before it sleeps. Waking a thread up costs more than a request.
-- Requests split across packets, pipelining, POST bodies and plain garbage are all handled. The old core hung on a request cut in two.
-- UB mode has retired. It turned out slower than the new core playing by the rules.
+> *"It was never the UB. It was the engineering all along."*
 
 Local numbers, not TechEmpower's: i9-10900KF, server on 4 cores, busy-polling `wrk` on 8 others, loopback, TechEmpower's headers,
 plaintext pipelined 16 deep. Millions of requests per second, best of 5 runs, because the desktop it ran on has other things
@@ -68,51 +25,49 @@ to do and a bad run only ever means somebody else needed the CPU:
 
 Four server cores, so 16 connections here is what TechEmpower's 256 is for its 56 threads, and 1024 is its 16384.
 The faf example has no `/json`. The old core stalls now and then at low concurrency, hence its 0.11.
+faf keeps the 1024 row by 2%. Noted.
+
+### Stability?
+Stable Rust 1.100.1, pinned. No nightly, no `#![feature]`.
+
+### Safety?
+`unsafe` where it pays, and only there.
+
+### Speed?
+**Still terrifyingly yes.**
+
+> Benchmarks were done using proper hardware, proper testing and, for the first time, proper software.
+> No undefined behaviors were harmed in the making of this core. They were simply let go.
 
 ---
 
-## 🚨 Disclaimer
+## 🧬 How it's built
 
-**This project is a high-speed conceptual art piece.**  
-Tachyon is not safe. Tachyon is not portable. Tachyon is not enterprise-ready.  
-If you're looking for stability, standards compliance, or long-term support — run. Now.  
-This is **undefined behavior as a feature**, not a bug.
-
-> Use in production only if your production is a black hole experiment or a meme farm.
+- One io_uring per core: multishot accept, multishot receive into a ring of provided buffers.
+- Answers leave with a plain `send` out of one hot buffer per worker. A buffer per connection looked clever until there were a few hundred of them.
+- While one completion is parsed, the next one's connection and bytes are already on their way into L1.
+- A worker that runs out of work spins on the ring's flag for a few dozen microseconds before it sleeps. Waking a thread up costs more than a request.
+- Requests split across packets, pipelining, POST bodies and plain garbage are all handled. The old core hung on a request cut in two. We don't talk about the old core.
 
 ---
 
-## 🤔 What is this?
+## 🪦 In memory of UB mode
 
-**Tachyon** is a web server built with one goal:  
-**to be so fast it causes UB in space-time itself.**
+UB mode used to top this page, held together by `unsafe`, bad ideas and enough `#[inline(always)]` to make a CPU scream.
+Then TechEmpower tagged us `broken`: the old core only built on nightly, and nightly doesn't wait for anyone.
+So the core got torn out and rebuilt on stable, by the rules, and the rules won. UB mode retired after losing to the core that plays fair.
 
-- Undefined behavior? ✅
-- Memory safety? 🛑
-- Zero-copy everything? ✅
-- Actually zero logic sometimes? ✅
-- Benchmarks? Nah, it's faster than the profiler.
-
-It’s held together with `unsafe`, bad ideas, and enough `#[inline(always)]` to make your CPU scream in branch-mispredicted agony.
+Its Eldritch compiler errors have been closed. So have its TCP connections to Cthulhu.
 
 ---
 
 ## 🌈 Features
 
-- Blazing fast HTTP parser using dark SIMD magic.
-- Custom io_uring engine, hand-fed with raw syscalls.
-- Core affinity? Yes. Hyperthreading? No idea.
-- No dependencies* (except the dozen that make it work).
-- Built-in Easter eggs that may or may not serve Rickrolls.
-- "Works on my machine" certification.
-
----
-
-## 🧪 Why?
-
-Because standards are for people who want their software to work.  
-This project exists for one reason: **fun**.  
-It's a playground for experiments, dark rituals, and "can I get 8M RPS with this hack?"
+- Blazing fast HTTP parser. SIMD magic, no longer dark.
+- Custom io_uring engine, one ring and one core per worker.
+- Core affinity? Yes. Hyperthreading? Not invited.
+- The `Date` header comes from [NanoClock](https://github.com/TachyonConcepts/NanoClock), the `/json` body from [Tachyon JSON](https://github.com/TachyonConcepts/TachyonJson). Both ours, both the fastest at their jobs, both with the races to prove it.
+- "Works on my machine" certification, now valid on yours too.
 
 ---
 
@@ -120,15 +75,21 @@ It's a playground for experiments, dark rituals, and "can I get 8M RPS with this
 
 - Linux 6+ with `io_uring`.
 - A CPU with AVX2.
-- Brain damage (optional but helps).
-- Willingness to debug kernel panics with `perf`.
+- A load generator that can keep up. Good luck.
+- `perf`, if you want to see where the time goes. There isn't much of it.
 
 ---
 
 ## 🐇 Easter Eggs?
 
-Yes. Find them.  
-No hints.  
+There used to be some. The new core needed the cycles.
+
+---
+
+## 🏆 Disclaimer
+
+Tachyon is no longer a conceptual art piece. It builds on stable, survives garbage and wins five of the six rows above.
+Found something faster? Open an issue with numbers. We'll wait. Not long, though.
 
 ---
 
