@@ -26,7 +26,7 @@ use std::{
 use thread_priority::{ThreadBuilderExt, ThreadPriority};
 use tracing::{error, info, warn};
 
-/// One receive buffer. Sixteen pipelined TechEmpower requests weigh about 2.7 KB.
+/// One receive buffer. Sixteen pipelined requests with a browser's headers weigh about 2.7 KB.
 const BUF_SIZE: usize = 4096;
 /// Receive buffers per worker. They come back right after their bytes are parsed,
 /// so this only has to cover one trip into the kernel, which hands out at most

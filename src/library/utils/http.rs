@@ -293,7 +293,7 @@ mod tests {
         }
     }
 
-    const TFB: &[u8] = b"GET /plaintext HTTP/1.1\r\nHost: tfb-server\r\nAccept: text/plain,text/html;q=0.9,application/xhtml+xml;q=0.9,application/xml;q=0.8,*/*;q=0.7\r\nConnection: keep-alive\r\n\r\n";
+    const BROWSER: &[u8] = b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\nAccept: text/plain,text/html;q=0.9,application/xhtml+xml;q=0.9,application/xml;q=0.8,*/*;q=0.7\r\nConnection: keep-alive\r\n\r\n";
 
     fn check(buf: &[u8]) {
         let want = reference(buf);
@@ -302,26 +302,26 @@ mod tests {
     }
 
     #[test]
-    fn tfb_request_and_every_prefix() {
-        for n in 0..=TFB.len() {
-            check(&TFB[..n]);
+    fn browser_request_and_every_prefix() {
+        for n in 0..=BROWSER.len() {
+            check(&BROWSER[..n]);
         }
         assert_eq!(
-            got(unsafe { parse(TFB) }),
-            Got::Request(b"GET".to_vec(), b"/plaintext".to_vec(), TFB.len())
+            got(unsafe { parse(BROWSER) }),
+            Got::Request(b"GET".to_vec(), b"/plaintext".to_vec(), BROWSER.len())
         );
     }
 
     #[test]
     fn pipelined_batch_walks_through() {
-        let batch: Vec<u8> = TFB.repeat(16);
+        let batch: Vec<u8> = BROWSER.repeat(16);
         let mut pos = 0;
         let mut n = 0;
         while pos < batch.len() {
             match unsafe { parse(&batch[pos..]) } {
                 Parsed::Request(_, path, len) => {
                     assert_eq!(path, b"/plaintext");
-                    assert_eq!(len, TFB.len());
+                    assert_eq!(len, BROWSER.len());
                     pos += len;
                     n += 1;
                 }
@@ -375,7 +375,7 @@ mod tests {
                 (0..len).map(|_| alphabet[(next() % alphabet.len() as u64) as usize]).collect()
             } else {
                 // A real request with a few bytes flipped to line breaks and spaces.
-                let mut b = TFB.repeat(2);
+                let mut b = BROWSER.repeat(2);
                 for _ in 0..(next() % 4) {
                     let at = (next() % b.len() as u64) as usize;
                     b[at] = alphabet[(next() % alphabet.len() as u64) as usize];

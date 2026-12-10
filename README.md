@@ -10,8 +10,8 @@ by undefined behavior. Then it grew up, and growing up made it faster.
 
 > *"It was never the UB. It was the engineering all along."*
 
-Local numbers, not TechEmpower's: i9-10900KF, server on 4 CPUs (two cores, hyperthreads included), busy-polling `wrk` on 8 others,
-loopback, TechEmpower's headers, plaintext pipelined 16 deep. The desktop it ran on has other things to do, so nobody gets judged
+Measured on an i9-10900KF: server on 4 CPUs (two cores, hyperthreads included), busy-polling `wrk` on 8 others, loopback,
+every request carrying a browser's headers, plaintext pipelined 16 deep. The desktop it ran on has other things to do, so nobody gets judged
 on one lucky run: twelve rounds, every server once a round, order rotated. The lead is the median of Tachyon's per-round ratio
 against each rival, then how many of the twelve rounds Tachyon took. Tachyon's own numbers are millions of requests per second:
 
@@ -24,7 +24,7 @@ against each rival, then how many of the twelve rounds Tachyon took. Tachyon's o
 | json      | 16          | 0.82 (0.60)            | —              | **+25%** 9/12  | **+24%** 12/12 | **+41%** 12/12 |
 | json      | 64          | 0.82 (0.71)            | —              | **+12%** 9/12  | **+26%** 9/12  | **+17%** 11/12 |
 
-Four server CPUs, so 16 connections here is what TechEmpower's 256 is for its 56 threads, and 1024 is its 16384.
+Four server CPUs, so that's 4 to 256 connections a CPU.
 
 Runs one after another still catch different minutes of a busy desktop, so the close calls went to a rematch where they can't:
 two servers at once, one core (two hyperthreads) each, each with its own `wrk` on four more CPUs and its own network namespace,
@@ -78,7 +78,7 @@ Stable Rust 1.100.1, pinned. No nightly, no `#![feature]`.
 ## 🪦 In memory of UB mode
 
 UB mode used to top this page, held together by `unsafe`, bad ideas and enough `#[inline(always)]` to make a CPU scream.
-Then TechEmpower tagged us `broken`: the old core only built on nightly, and nightly doesn't wait for anyone.
+Then nightly moved on and the build broke: the old core only built on nightly, and nightly doesn't wait for anyone.
 So the core got torn out and rebuilt on stable, by the rules, and the rules won. UB mode retired after losing to the core that plays fair.
 
 Its Eldritch compiler errors have been closed. So have its TCP connections to Cthulhu.
