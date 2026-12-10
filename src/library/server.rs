@@ -28,13 +28,22 @@ use tracing::{error, info, warn};
 
 /// One receive buffer. Sixteen pipelined requests with a browser's headers weigh about 2.7 KB.
 const BUF_SIZE: usize = 4096;
-/// Receive buffers per worker. They come back right after their bytes are parsed,
-/// so this only has to cover one trip into the kernel, which hands out at most
-/// 20 completions a trip since 6.13. Every buffer past that is just a buffer the
-/// kernel writes into cold: 128 of them were half a megabyte going round and
-/// round, never in cache when the next request landed. 16 runs dry, 32 never
-/// does. `TACHYON_BUFS` overrides it.
+/// Receive buffers a worker starts with. They come back right after their bytes
+/// are parsed, so while clients keep the line busy they only have to cover one
+/// trip into the kernel, and every buffer past that is one the kernel writes
+/// into cold: 128 of them were half a megabyte going round and round, never in
+/// cache when the next request landed. 32 it is.
+///
+/// Clients that talk in bursts are another story. 256 connections speaking at
+/// once want 256 buffers in one trip, and each one that finds the ring empty
+/// costs a receive armed again for nothing: half a million a second, a fifth
+/// of the throughput. So a worker that runs dry `GROW_AFTER` times within a
+/// second doubles its buffers, up to `BUF_MAX`. A busy client that never
+/// pauses misses a buffer under a hundred times a second and keeps its 32.
+/// `TACHYON_BUFS` and `TACHYON_BUFS_MAX` override the two sizes.
 const BUF_COUNT: u16 = 32;
+const BUF_MAX: u16 = 4096;
+const GROW_AFTER: u32 = 4096;
 /// Responses piled up for one connection. A client that keeps asking and never
 /// reads gets cut off here instead of eating all the memory.
 const MAX_OUT: usize = 16 << 20;
@@ -285,6 +294,8 @@ struct Worker<H> {
     loops: u64,
     /// Receives that found the buffer ring empty.
     starved: u64,
+    /// The same, this second and since the ring last grew.
+    hungry: u32,
 }
 
 /// Pushes an SQE, making room first if the queue is full.
@@ -338,11 +349,17 @@ unsafe fn work<H: Handler>(listener: RawFd, uring_size: u32, handler: H) -> io::
     if fixed {
         submitter.register_files_sparse(slots)?;
     }
-    let buf_count = std::env::var("TACHYON_BUFS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(BUF_COUNT);
-    let bufs = BufRing::new(&submitter, ring_fd, BUF_GROUP, buf_count, BUF_SIZE)?;
+    let env = |name: &str, default: u16| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(default)
+    };
+    let buf_max = env("TACHYON_BUFS_MAX", BUF_MAX)
+        .clamp(1, 32768)
+        .next_power_of_two();
+    let buf_count = env("TACHYON_BUFS", BUF_COUNT);
+    let bufs = BufRing::new(&submitter, ring_fd, BUF_GROUP, buf_count, buf_max, BUF_SIZE)?;
     // Without the task run flag there is nothing to watch.
     let spin = if uring::raises_taskrun_flag(kind) {
         std::env::var("TACHYON_SPIN")
@@ -373,6 +390,7 @@ unsafe fn work<H: Handler>(listener: RawFd, uring_size: u32, handler: H) -> io::
         served: 0,
         loops: 0,
         starved: 0,
+        hungry: 0,
     };
     w.tick();
     push(
@@ -382,6 +400,12 @@ unsafe fn work<H: Handler>(listener: RawFd, uring_size: u32, handler: H) -> io::
     );
     loop {
         w.flush(&mut sq, &submitter);
+        if w.hungry >= GROW_AFTER {
+            w.hungry = 0;
+            if w.bufs.grow() {
+                info!("Receive buffers: {}", w.bufs.count());
+            }
+        }
         w.bufs.publish();
         sq.sync();
         if spin != 0 && sq.is_empty() {
@@ -442,6 +466,7 @@ impl<H: Handler> Worker<H> {
         self.served = 0;
         self.loops = 0;
         self.starved = 0;
+        self.hungry = 0;
     }
 
     /// Hands every connection with fresh responses to the kernel.
@@ -574,6 +599,7 @@ impl<H: Handler> Worker<H> {
         if result == -libc::ENOBUFS {
             // Out of buffers for a moment. They're back by the time this goes in.
             self.starved += 1;
+            self.hungry += 1;
             if !more {
                 self.rearm(idx, sq, submitter);
             }

@@ -140,6 +140,7 @@ Knobs, all optional:
 | `TACHYON_SEND`    | `direct`  | `ring` sends everything through io_uring instead             |
 | `TACHYON_RING`    | `defer`   | `coop` or `plain` skip the newer ring setup flags            |
 | `TACHYON_FIXED`   | `1`       | `0` turns off registered files (only matters with `ring`)    |
-| `TACHYON_BUFS`    | `32`      | Receive buffers per worker, 4 KB each                        |
+| `TACHYON_BUFS`    | `32`      | Receive buffers a worker starts with, 4 KB each              |
+| `TACHYON_BUFS_MAX`| `4096`    | Most it doubles up to when receives keep finding none free   |
 | `TACHYON_ENTRIES` | `4096`    | Submission queue size, the completion queue gets 8x          |
 | `TACHYON_SPIN`    | `100`     | Microseconds to wait for work before sleeping, `0` to sleep  |

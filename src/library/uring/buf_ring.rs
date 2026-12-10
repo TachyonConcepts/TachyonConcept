@@ -18,9 +18,13 @@ pub struct BufRing {
     buf_size: usize,
     mask: u16,
     tail: u16,
+    /// Buffers in use. The ring has room for `mask + 1`.
+    count: u16,
 }
 
 impl BufRing {
+    /// `start` buffers now, room in the ring for `max` (a power of two).
+    ///
     /// # Safety
     /// The memory is never freed: a worker and its ring live until the
     /// process dies, and so does this.
@@ -28,26 +32,31 @@ impl BufRing {
         submitter: &Submitter,
         ring_fd: RawFd,
         group: u16,
-        entries: u16,
+        start: u16,
+        max: u16,
         buf_size: usize,
     ) -> io::Result<BufRing> {
         assert!(
-            entries.is_power_of_two(),
+            max.is_power_of_two(),
             "buffer ring size must be a power of two"
         );
         let ring = alloc_zeroed(
-            Layout::from_size_align(entries as usize * size_of::<BufRingEntry>(), 4096).unwrap(),
+            Layout::from_size_align(max as usize * size_of::<BufRingEntry>(), 4096).unwrap(),
         ) as *mut BufRingEntry;
-        let bufs =
-            alloc_zeroed(Layout::from_size_align(entries as usize * buf_size, 4096).unwrap());
-        if ring.is_null() || bufs.is_null() {
+        // Address space for every buffer the ring can take, pages only for
+        // the ones in use: untouched anonymous memory costs nothing.
+        let bufs = libc::mmap(
+            core::ptr::null_mut(),
+            max as usize * buf_size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        );
+        if ring.is_null() || bufs == libc::MAP_FAILED {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
-        // Touch every page now. The first packets have better things to do
-        // than wait for page faults.
-        for page in (0..entries as usize * buf_size).step_by(4096) {
-            bufs.add(page).write_volatile(0);
-        }
+        let entries = max;
         if let Err(e) = submitter.register_buf_ring_with_flags(ring as u64, entries, group, 0) {
             // Ubuntu's 6.8 kernels (6.8.0-151 at least) check the reserved
             // fields upside down: zeros get EINVAL, anything else gets in.
@@ -61,22 +70,56 @@ impl BufRing {
         }
         let mut me = BufRing {
             ring,
-            bufs,
+            bufs: bufs.cast(),
             buf_size,
-            mask: entries - 1,
+            mask: max - 1,
             tail: 0,
+            count: 0,
         };
-        for bid in 0..entries {
-            me.give_back(bid);
-        }
+        me.add(start.clamp(1, max));
         me.publish();
         Ok(me)
+    }
+
+    /// Buffers in use.
+    #[inline(always)]
+    pub fn count(&self) -> u16 {
+        self.count
+    }
+
+    /// Doubles the buffers, as far as the ring has room. The kernel sees the
+    /// new ones after the next [`publish`](Self::publish). False when it's full.
+    ///
+    /// # Safety
+    /// Only from the thread that owns the ring.
+    #[cold]
+    pub unsafe fn grow(&mut self) -> bool {
+        let room = self.mask as u32 + 1;
+        if self.count as u32 >= room {
+            return false;
+        }
+        self.add((self.count as u32 * 2).min(room) as u16);
+        true
+    }
+
+    #[cold]
+    unsafe fn add(&mut self, to: u16) {
+        // Touch every page now. The first packets have better things to do
+        // than wait for page faults.
+        for page in (self.count as usize * self.buf_size..to as usize * self.buf_size).step_by(4096)
+        {
+            self.bufs.add(page).write_volatile(0);
+        }
+        for bid in self.count..to {
+            self.give_back(bid);
+        }
+        self.count = to;
     }
 
     /// Where buffer `bid` lives.
     ///
     /// # Safety
-    /// `bid` must be one of ours: below the number of entries.
+    /// `bid` must be one of ours: below [`count`](Self::count).
     #[inline(always)]
     pub unsafe fn buf(&self, bid: u16) -> *const u8 {
         self.bufs.add(bid as usize * self.buf_size)
