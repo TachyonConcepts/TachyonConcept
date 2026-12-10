@@ -207,7 +207,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "tachyon"
+name = "tachyon_json"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "896c904ae716ae6b3ec4cb8d0f68bdfcd84acb7043612d614d4c7cdd538cb09e"
+dependencies = [
+ "zmij",
+]
+
+[[package]]
+name = "tachyon_server"
 version = "0.2.0"
 dependencies = [
  "core_affinity",
@@ -222,15 +231,6 @@ dependencies = [
  "thread-priority",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "tachyon_json"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "896c904ae716ae6b3ec4cb8d0f68bdfcd84acb7043612d614d4c7cdd538cb09e"
-dependencies = [
- "zmij",
 ]
 
 [[package]]

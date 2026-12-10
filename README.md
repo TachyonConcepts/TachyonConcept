@@ -117,13 +117,21 @@ Found something faster? Open an issue with numbers. We'll wait. Not long, though
 
 ---
 
-## 📦 Building
+## 📦 Installing
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo install tachyon_server
+```
+
+That puts a `tachyon` binary in `~/.cargo/bin`. Keep the flag: without it the SIMD parser can't inline and leaves speed on the table.
+
+## 🔧 Building
 
 ```bash
 cargo build --release
 ```
 
-The compiler version comes from `rust-toolchain.toml`.
+The compiler version comes from `rust-toolchain.toml`, the CPU flags from `.cargo/config.toml`.
 
 ## 🏃 Running
 
@@ -144,3 +152,9 @@ Knobs, all optional:
 | `TACHYON_BUFS_MAX`| `4096`    | Most it doubles up to when receives keep finding none free   |
 | `TACHYON_ENTRIES` | `4096`    | Submission queue size, the completion queue gets 8x          |
 | `TACHYON_SPIN`    | `100`     | Microseconds to wait for work before sleeping, `0` to sleep  |
+
+---
+
+## 📜 License
+
+[MPL-2.0](LICENSE). Run it anywhere, build closed products around it. Ship a changed Tachyon and its changed files go out under MPL-2.0 too, with the copyright lines intact.

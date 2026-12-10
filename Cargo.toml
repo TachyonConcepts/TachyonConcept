@@ -1,7 +1,20 @@
 [package]
-name = "tachyon"
+name = "tachyon_server"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.100"
+description = "HTTP/1.1 server on io_uring: one ring per core, stable Rust, nothing left on the table. Linux, x86-64 with AVX2."
+license = "MPL-2.0"
+repository = "https://github.com/TachyonConcepts/TachyonConcept"
+homepage = "https://hpcl.io/tachyon"
+readme = "README.md"
+keywords = ["io-uring", "http", "server", "linux", "performance"]
+categories = ["web-programming::http-server", "network-programming"]
+include = ["/src/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE"]
+
+[[bin]]
+name = "tachyon"
+path = "src/main.rs"
 
 [dependencies]
 io-uring = "0.7.16"
