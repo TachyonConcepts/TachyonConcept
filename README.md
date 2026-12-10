@@ -11,38 +11,39 @@ by undefined behavior. Then it grew up, and growing up made it faster.
 > *"It was never the UB. It was the engineering all along."*
 
 Local numbers, not TechEmpower's: i9-10900KF, server on 4 CPUs (two cores, hyperthreads included), busy-polling `wrk` on 8 others,
-loopback, TechEmpower's headers, plaintext pipelined 16 deep. Millions of requests per second, best of 8 rounds, everyone once
-a round in rotating order, because the desktop it ran on has other things to do and a bad run only ever means somebody else
-needed the CPU:
+loopback, TechEmpower's headers, plaintext pipelined 16 deep. The desktop it ran on has other things to do, so nobody gets judged
+on one lucky run: twelve rounds, every server once a round, order rotated. The lead is the median of Tachyon's per-round ratio
+against each rival, then how many of the twelve rounds Tachyon took. Tachyon's own numbers are millions of requests per second:
 
-| Test      | Connections | Tachyon   | faf   | libreactor | pico.v | viltrum |
-|-----------|-------------|-----------|-------|------------|--------|---------|
-| plaintext | 16          | **8.23**  | 6.64  | 6.04       | 5.76   | 3.80    |
-| plaintext | 64          | **10.37** | 9.89  | 9.32       | 8.67   | 4.92    |
-| plaintext | 256         | **10.63** | 10.42 | 9.43       | 8.60   | 4.91    |
-| plaintext | 1024        | **7.25**  | 6.83  | 5.46       | 4.74   | 3.30    |
-| json      | 16          | **0.80**  | —     | 0.73       | 0.67   | 0.63    |
-| json      | 64          | **0.82**  | —     | 0.72       | 0.65   | 0.65    |
+| Test      | Connections | Tachyon, best (median) | vs faf         | vs libreactor  | vs pico.v      | vs viltrum     |
+|-----------|-------------|------------------------|----------------|----------------|----------------|----------------|
+| plaintext | 16          | 8.85 (7.71)            | **+41%** 12/12 | **+38%** 12/12 | **+49%** 12/12 | **2.3×** 12/12 |
+| plaintext | 64          | 9.76 (8.70)            | **+6%** 9/12   | **+8%** 11/12  | **+20%** 12/12 | **2.1×** 12/12 |
+| plaintext | 256         | 9.94 (9.52)            | **+4%** 8/12   | **+12%** 12/12 | **+31%** 12/12 | **2.2×** 12/12 |
+| plaintext | 1024        | 7.23 (5.93)            | **+11%** 9/12  | **+22%** 11/12 | **+32%** 12/12 | **2.0×** 12/12 |
+| json      | 16          | 0.82 (0.60)            | —              | **+25%** 9/12  | **+24%** 12/12 | **+41%** 12/12 |
+| json      | 64          | 0.82 (0.71)            | —              | **+12%** 9/12  | **+26%** 9/12  | **+17%** 11/12 |
 
 Four server CPUs, so 16 connections here is what TechEmpower's 256 is for its 56 threads, and 1024 is its 16384.
 
-Best of 8 on a busy desktop is still a lottery, just with better odds. So they also raced head to head: two servers at once,
-one core (two hyperthreads) each, each with its own `wrk` on four more CPUs and its own network namespace, trading cores
-every round. Half the CPUs, so half the connections. Tachyon's lead, median of ten rounds:
+Runs one after another still catch different minutes of a busy desktop, so the close calls went to a rematch where they can't:
+two servers at once, one core (two hyperthreads) each, each with its own `wrk` on four more CPUs and its own network namespace,
+trading cores every round. Half the CPUs, so half the connections. Tachyon's lead, median of the rounds, and rounds taken:
 
-| Test      | Connections | vs faf   | vs libreactor | vs pico.v | vs viltrum |
-|-----------|-------------|----------|---------------|-----------|------------|
-| plaintext | 8           | **+41%** | **+49%**      | **+66%**  | **2.2×**   |
-| plaintext | 32          | **+9%**  | **+14%**      | **+26%**  | **2.1×**   |
-| plaintext | 128         | **+3%**  | **+18%**      | **+29%**  | **2.2×**   |
-| plaintext | 512         | **+3%**  | **+27%**      | **+43%**  | **2.3×**   |
-| json      | 8           | —        | **+13%**      | **+22%**  | **+35%**   |
-| json      | 32          | —        | **+11%**      | **+20%**  | **+23%**   |
+| Test      | Connections | vs faf         | vs libreactor  | vs pico.v | vs viltrum |
+|-----------|-------------|----------------|----------------|-----------|------------|
+| plaintext | 8           | **+41%**       | **+49%**       | **+66%**  | **2.2×**   |
+| plaintext | 32          | **+12%** 14/14 | **+14%**       | **+26%**  | **2.1×**   |
+| plaintext | 128         | **+9%** 19/20  | **+18%**       | **+29%**  | **2.2×**   |
+| plaintext | 512         | **+4%** 18/20  | **+27%**       | **+43%**  | **2.3×**   |
+| json      | 8           | —              | **+19%** 15/16 | **+22%**  | **+35%**   |
+| json      | 32          | —              | **+13%** 16/16 | **+20%**  | **+23%**   |
 
+The cells without a count are ten rounds each and weren't close enough to need more.
 Past a hundred connections a core, everybody is mostly waiting on the kernel's TCP stack and on `wrk`, so the gaps shrink.
-They don't flip.
+They don't flip: faf took 3 rounds out of 54 in the rematch.
 
-The faf example has no `/json`. Its threads pin themselves to CPUs 0..N, so in the head-to-head they pin to the CPUs they're
+The faf example has no `/json`. Its threads pin themselves to CPUs 0..N, so in the rematch they pin to the CPUs they're
 given instead. Nothing else changed. faf used to keep the 1024 row. Not anymore.
 
 ### Stability?
