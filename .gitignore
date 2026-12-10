@@ -5,6 +5,8 @@
 !.gitignore
 !Cargo.lock
 !Cargo.toml
+!LICENSE
+!README.md
 !docker-compose.yaml
 !Dockerfile
 !run.sh

@@ -1,3 +1,9 @@
+// Copyright (c) 2025-2026 TachyonConcepts, https://github.com/TachyonConcepts/TachyonConcept
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 use crate::library::{
     server_internals::{
         OP_ACCEPT, OP_CLOSE, OP_RECV, OP_SEND, OP_SHUTDOWN, build_listener, pack, unpack,
@@ -8,8 +14,8 @@ use crate::library::{
         kernel_cmds::{self, BUF_GROUP, accept_multi, close, recv_multi, send, shutdown},
     },
     utils::{
-        faf_helpers::attach_reuseport_cbpf,
         http::{self, Parsed},
+        reuseport::steer_by_cpu,
     },
 };
 use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
@@ -117,7 +123,9 @@ pub fn run<H: Handler>(server: Server, handler: H) -> io::Result<()> {
     let listeners = (0..server.workers)
         .map(|_| build_listener(server.addr))
         .collect::<io::Result<Vec<TcpListener>>>()?;
-    attach_reuseport_cbpf(listeners[0].as_raw_fd() as isize);
+    if let Err(e) = steer_by_cpu(listeners[0].as_raw_fd()) {
+        warn!("CPU steering is off, the kernel hashes connections instead: {e}");
+    }
     info!(
         "Listening on {} with {} workers",
         server.addr, server.workers
