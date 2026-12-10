@@ -38,16 +38,18 @@
 //! goes in through an `Arc`.
 //!
 //! Every worker pins itself to one CPU and listens on its own
-//! `SO_REUSEPORT` socket; connections stay on the CPU whose packet started
-//! them. Linux 6.1 or newer, x86-64 with AVX2.
+//! `SO_REUSEPORT` socket. A new connection goes to the worker for the CPU its
+//! first packet came in on, modulo the number of workers, so with fewer
+//! workers than CPUs each client thread still talks to one worker.
+//! Linux 6.1 or newer, x86-64 with AVX2.
 //!
 //! Answers pile up in one buffer per worker and leave in one system call a
 //! loop, grouped by the CPU each client's packets arrive on, so a client
 //! thread wakes up once for a pile of answers.
 //!
 //! Environment knobs, for tuning without a rebuild: `TACHYON_WORKERS`,
-//! `TACHYON_SPIN` (microseconds a worker watches for work before it sleeps,
-//! 0 for none), `TACHYON_BUFS` and `TACHYON_BUFS_MAX` (receive buffers),
+//! `TACHYON_SPIN` (most microseconds a worker watches for work before it
+//! sleeps, 0 for none; it stops watching when work keeps coming late), `TACHYON_BUFS` and `TACHYON_BUFS_MAX` (receive buffers),
 //! `TACHYON_SEND` and `TACHYON_SORT` (how answers leave). The README has
 //! the whole table.
 

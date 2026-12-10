@@ -67,15 +67,21 @@ Stable Rust 1.100.1, pinned. No nightly, no `#![feature]`.
   it wakes up once for a pile of answers instead of once for every few. Every wake-up is an interrupt from our core to its
   core, and under a hypervisor every interrupt is a trip out of the guest that nobody's profiler sees. Fewer trips, 10%
   more requests on the same core, a `getsockopt` per connection every few seconds to pay for it.
+- A new connection goes to the worker for the CPU its first packet came in on: three instructions of classic BPF on the
+  `SO_REUSEPORT` group, CPU number modulo the number of workers. With fewer workers than cores, every client thread
+  still talks to exactly one worker. Leave it to the kernel's hash and two workers split every client thread between
+  them, both waking it: on two cores that costs up to 10% of the requests.
 - 32 receive buffers per worker to start with, doubled whenever receives find none free.
 - The parser reads the request line first, then finds the blank line and any `Connection` header in one pass, 32 bytes
   at a time. `keep-alive` and `close` are three compares; anything fancier takes the long way.
 - Responses are written straight into the send buffer, one bounds check for the whole head, copies of known sizes
   done as two loads and two stores instead of a call to `memcpy`.
 - While one completion is parsed, the next one's connection and bytes are already on their way into L1.
-- A worker that runs out of work watches the ring's flag for a hundred microseconds before it sleeps. Waking a thread up
-  costs more than a request. The budget is time read off the TSC, and there's no `pause` in the loop: under a hypervisor,
-  enough `pause`s in a row are another trip out of the guest.
+- A worker that runs out of work watches the ring's flag for up to a hundred microseconds before it sleeps. Waking a
+  thread up costs more than a request. Spinning through a wait that's longer than a wake-up costs more still, so a worker
+  keeps an average of how long its waits run and sleeps through the long ones, trying again every 64th loop. On two
+  cores at 16 connections each that's another 4%. The budget is time read off the TSC, and there's no `pause` in the
+  loop: under a hypervisor, enough `pause`s in a row are another trip out of the guest.
 - Requests split across packets, pipelining, POST bodies and plain garbage are all handled. The old core hung on a request cut in two. We don't talk about the old core.
 
 ---
@@ -207,7 +213,7 @@ Knobs, all optional:
 | `TACHYON_BUFS`    | `32`      | Receive buffers a worker starts with, 4 KB each              |
 | `TACHYON_BUFS_MAX`| `4096`    | Most it doubles up to when receives keep finding none free   |
 | `TACHYON_ENTRIES` | `4096`    | Submission queue size, the completion queue gets 8x          |
-| `TACHYON_SPIN`    | `100`     | Microseconds to wait for work before sleeping, `0` to sleep  |
+| `TACHYON_SPIN`    | `100`     | Longest wait for work before sleeping, in µs, `0` to sleep   |
 | `TACHYON_PAUSE`   | `0`       | `1` puts a `pause` in that wait, for bare metal              |
 
 ---

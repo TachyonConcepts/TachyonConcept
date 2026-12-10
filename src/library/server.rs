@@ -68,6 +68,11 @@ const DEFAULT_URING_SIZE: u32 = 4096;
 /// worker finds out what it is on its own machine first.
 /// `TACHYON_SPIN` overrides it, 0 turns it off.
 const SPIN_US: u64 = 100;
+/// A worker keeps spinning while its waits average less than this. A spin cut
+/// short that soon saved a trip through sleep and wake-up, which costs about
+/// as much under a hypervisor. Longer waits cost more than they save, so a
+/// worker that sees them sleeps instead and checks again every 64th loop.
+const SPIN_WORTH_US: u64 = 4;
 /// Seconds before a connection's client CPU is looked up again.
 const CPU_RECHECK: u16 = 4;
 
@@ -133,7 +138,7 @@ pub fn run<H: Handler>(server: Server, handler: H) -> io::Result<()> {
     let listeners = (0..server.workers)
         .map(|_| build_listener(server.addr))
         .collect::<io::Result<Vec<TcpListener>>>()?;
-    if let Err(e) = steer_by_cpu(listeners[0].as_raw_fd()) {
+    if let Err(e) = steer_by_cpu(listeners[0].as_raw_fd(), listeners.len()) {
         warn!("CPU steering is off, the kernel hashes connections instead: {e}");
     }
     info!(
@@ -421,6 +426,15 @@ struct Worker<H> {
     // RPS and Hz
     served: u64,
     loops: u64,
+    /// Spins that work cut short, spins that ran out, and TSC ticks spent
+    /// spinning, this second.
+    spin_hits: u64,
+    spin_misses: u64,
+    spun: u64,
+    /// Ticks the last few spins took, on average, the ones that ran out too.
+    wait_avg: u64,
+    /// TSC ticks a second.
+    tsc_hz: u64,
     /// Receives that found the buffer ring empty.
     starved: u64,
     /// The same, this second and since the ring last grew.
@@ -530,10 +544,9 @@ unsafe fn work<H: Handler>(
         0
     };
     info!("Ring ready: {kind}, {slots} connection slots, fixed files: {fixed}, spin: {spin} µs");
-    let spin = match spin {
-        0 => 0,
-        us => us.saturating_mul(ticks_per_us()),
-    };
+    let tpu = if spin == 0 { 1 } else { ticks_per_us() };
+    let spin = spin.saturating_mul(tpu);
+    let worth = SPIN_WORTH_US * tpu;
     // No `pause` in the wait unless asked: under a hypervisor a loop of them
     // trips the pause filter, and every trip is an exit to the host that the
     // guest books as busy time spent on nothing.
@@ -558,6 +571,11 @@ unsafe fn work<H: Handler>(
         live: 0,
         served: 0,
         loops: 0,
+        spin_hits: 0,
+        spin_misses: 0,
+        spun: 0,
+        wait_avg: 0,
+        tsc_hz: tpu * 1_000_000,
         starved: 0,
         hungry: 0,
     };
@@ -580,16 +598,30 @@ unsafe fn work<H: Handler>(
         }
         w.bufs.publish();
         sq.sync();
-        if spin != 0 && sq.is_empty() {
-            // Nothing to hand in. Watch for work a little before asking to sleep.
-            let end = _rdtsc() + spin;
+        if spin != 0 && sq.is_empty() && (w.wait_avg <= worth || w.loops % 64 == 0) {
+            // Nothing to hand in. Watch for work a little before asking to
+            // sleep, while that keeps paying.
+            let start = _rdtsc();
+            let end = start + spin;
+            let mut now = start;
             if pause {
-                while !sq.taskrun() && _rdtsc() < end {
+                while !sq.taskrun() && now < end {
                     core::hint::spin_loop();
+                    now = _rdtsc();
                 }
             } else {
-                while !sq.taskrun() && _rdtsc() < end {}
+                while !sq.taskrun() && now < end {
+                    now = _rdtsc();
+                }
             }
+            let took = now - start;
+            w.spun += took;
+            if now < end {
+                w.spin_hits += 1;
+            } else {
+                w.spin_misses += 1;
+            }
+            w.wait_avg = w.wait_avg - w.wait_avg / 8 + took / 8;
         }
         cq.sync();
         if let Err(e) = submitter.submit_and_wait(1) {
@@ -631,15 +663,22 @@ impl<H: Handler> Worker<H> {
         nano_http_date(&mut self.date, false);
         if self.served != 0 {
             info!(
-                "Server: RPS: {} kHz: {} CONNS: {} STARVED: {}",
+                "Server: RPS: {} kHz: {} CONNS: {} STARVED: {} SPUN: {} found work, {} ran out, {}% of the second, {} ns lately",
                 self.served,
                 self.loops / 1000,
                 self.live,
-                self.starved
+                self.starved,
+                self.spin_hits,
+                self.spin_misses,
+                self.spun * 100 / self.tsc_hz.max(1),
+                self.wait_avg * 1_000_000_000 / self.tsc_hz.max(1)
             );
         }
         self.served = 0;
         self.loops = 0;
+        self.spin_hits = 0;
+        self.spin_misses = 0;
+        self.spun = 0;
         self.starved = 0;
         self.hungry = 0;
     }
