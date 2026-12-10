@@ -2,6 +2,7 @@ use io_uring::{Submitter, types::BufRingEntry};
 use std::{
     alloc::{Layout, alloc_zeroed},
     io,
+    os::fd::RawFd,
     sync::atomic::{AtomicU16, Ordering},
 };
 
@@ -25,6 +26,7 @@ impl BufRing {
     /// process dies, and so does this.
     pub unsafe fn new(
         submitter: &Submitter,
+        ring_fd: RawFd,
         group: u16,
         entries: u16,
         buf_size: usize,
@@ -46,7 +48,17 @@ impl BufRing {
         for page in (0..entries as usize * buf_size).step_by(4096) {
             bufs.add(page).write_volatile(0);
         }
-        submitter.register_buf_ring_with_flags(ring as u64, entries, group, 0)?;
+        if let Err(e) = submitter.register_buf_ring_with_flags(ring as u64, entries, group, 0) {
+            // Ubuntu's 6.8 kernels (6.8.0-151 at least) check the reserved
+            // fields upside down: zeros get EINVAL, anything else gets in.
+            // So ask once more with one bit set. A kernel that checks them
+            // the right way says no again, and the first error stands.
+            if e.raw_os_error() != Some(libc::EINVAL)
+                || !register_upside_down(ring_fd, ring as u64, entries, group)
+            {
+                return Err(e);
+            }
+        }
         let mut me = BufRing {
             ring,
             bufs,
@@ -91,4 +103,32 @@ impl BufRing {
     pub unsafe fn publish(&self) {
         (*(BufRingEntry::tail(self.ring) as *const AtomicU16)).store(self.tail, Ordering::Release);
     }
+}
+
+/// IORING_REGISTER_PBUF_RING by hand, with a reserved field the kernel above
+/// wants dirty.
+unsafe fn register_upside_down(ring_fd: RawFd, ring_addr: u64, entries: u16, group: u16) -> bool {
+    #[repr(C)]
+    struct BufReg {
+        ring_addr: u64,
+        ring_entries: u32,
+        bgid: u16,
+        flags: u16,
+        resv: [u64; 3],
+    }
+    let reg = BufReg {
+        ring_addr,
+        ring_entries: entries as u32,
+        bgid: group,
+        flags: 0,
+        resv: [0, 0, 1],
+    };
+    const IORING_REGISTER_PBUF_RING: libc::c_long = 22;
+    libc::syscall(
+        libc::SYS_io_uring_register,
+        ring_fd,
+        IORING_REGISTER_PBUF_RING,
+        &reg as *const BufReg,
+        1,
+    ) == 0
 }

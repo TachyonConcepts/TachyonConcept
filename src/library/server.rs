@@ -124,7 +124,10 @@ pub fn run<H: Handler>(server: Server, handler: H) -> io::Result<()> {
                 // kernel looks a descriptor up without taking a reference, so a
                 // send skips two atomics on a cold cache line.
                 if unsafe { libc::unshare(libc::CLONE_FILES) } != 0 {
-                    warn!("unshare(CLONE_FILES) failed: {}", io::Error::last_os_error());
+                    warn!(
+                        "unshare(CLONE_FILES) failed: {}",
+                        io::Error::last_os_error()
+                    );
                 }
                 if let Some(core) = core
                     && !core_affinity::set_for_current(core)
@@ -325,6 +328,7 @@ unsafe fn work<H: Handler>(listener: RawFd, uring_size: u32, handler: H) -> io::
         .and_then(|v| v.parse().ok())
         .unwrap_or(uring_size);
     let (mut ring, kind) = uring::build(uring_size, &mode)?;
+    let ring_fd = ring.as_raw_fd();
     let (submitter, mut sq, mut cq) = ring.split();
     let mut limit: libc::rlimit = std::mem::zeroed();
     libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
@@ -338,7 +342,7 @@ unsafe fn work<H: Handler>(listener: RawFd, uring_size: u32, handler: H) -> io::
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(BUF_COUNT);
-    let bufs = BufRing::new(&submitter, BUF_GROUP, buf_count, BUF_SIZE)?;
+    let bufs = BufRing::new(&submitter, ring_fd, BUF_GROUP, buf_count, BUF_SIZE)?;
     // Without the task run flag there is nothing to watch.
     let spin = if uring::raises_taskrun_flag(kind) {
         std::env::var("TACHYON_SPIN")
