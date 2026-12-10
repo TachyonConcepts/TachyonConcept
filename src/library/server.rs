@@ -29,6 +29,7 @@ use std::{
     io,
     net::TcpListener,
     os::fd::{AsRawFd, RawFd},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -116,6 +117,8 @@ impl Server {
     }
 
     /// Starts the workers and serves with `handler` until the process ends.
+    /// Returns only if a worker can't get going: the address is taken, or
+    /// io_uring is missing or forbidden (a container's seccomp filter, say).
     pub fn run<H: Handler>(self, handler: H) -> io::Result<()> {
         run(self, handler)
     }
@@ -137,8 +140,12 @@ pub fn run<H: Handler>(server: Server, handler: H) -> io::Result<()> {
         "Listening on {} with {} workers",
         server.addr, server.workers
     );
+    // Every worker reports once, ready or not, so a ring that can't be set up
+    // comes back as an error here instead of a log line nobody reads.
+    let (ready_tx, ready_rx) = mpsc::channel::<io::Result<()>>();
     for (i, listener) in listeners.into_iter().enumerate() {
         let core = (!cores.is_empty()).then(|| cores[i % cores.len()]);
+        let ready = ready_tx.clone();
         let uring_size = server.uring_size;
         let handler = handler.clone();
         thread::Builder::new()
@@ -160,15 +167,32 @@ pub fn run<H: Handler>(server: Server, handler: H) -> io::Result<()> {
                     error!("Failed to set core affinity");
                 }
                 // The thread lives forever, unless panic takes it to Valhalla
+                let mut ready = Some(ready);
                 loop {
-                    if let Err(e) =
-                        unsafe { work(listener.as_raw_fd(), uring_size, handler.clone()) }
-                    {
+                    if let Err(e) = unsafe {
+                        work(listener.as_raw_fd(), uring_size, handler.clone(), &mut ready)
+                    } {
+                        // Never served a thing: no point trying again.
+                        if let Some(ready) = ready.take() {
+                            let _ = ready.send(Err(io::Error::new(
+                                e.kind(),
+                                format!("worker {i} couldn't start its ring: {e}"),
+                            )));
+                            return;
+                        }
                         error!("worker error: {e}");
                         thread::sleep(Duration::from_secs(1));
                     }
                 }
             })?;
+    }
+    drop(ready_tx);
+    for _ in 0..server.workers {
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => break,
+        }
     }
     // Main thread parks itself like a good coordinator
     loop {
@@ -454,7 +478,12 @@ fn incoming_cpu(fd: RawFd) -> u16 {
 }
 
 /// One worker: one ring, one listener, one core, no locks, no sharing.
-unsafe fn work<H: Handler>(listener: RawFd, uring_size: u32, handler: H) -> io::Result<()> {
+unsafe fn work<H: Handler>(
+    listener: RawFd,
+    uring_size: u32,
+    handler: H,
+    ready: &mut Option<mpsc::Sender<io::Result<()>>>,
+) -> io::Result<()> {
     let mode = std::env::var("TACHYON_RING").unwrap_or_else(|_| "defer".into());
     let send_mode = match std::env::var("TACHYON_SEND").as_deref() {
         Ok("direct") => SendMode::Direct,
@@ -538,6 +567,9 @@ unsafe fn work<H: Handler>(listener: RawFd, uring_size: u32, handler: H) -> io::
         &submitter,
         &accept_multi(listener, fixed, pack(OP_ACCEPT, 0)),
     );
+    if let Some(ready) = ready.take() {
+        let _ = ready.send(Ok(()));
+    }
     loop {
         w.flush(&mut sq, &submitter);
         if w.hungry >= GROW_AFTER {

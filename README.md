@@ -6,45 +6,40 @@ An HTTP/1.1 server on io_uring, one ring per core, on stable Rust. It started as
 by undefined behavior. Then it grew up, and growing up made it faster.
 
 ---
-## 🏁 Benchmark: Plaintext — or How I Stopped Cheating and Kept Winning
+## 🏁 Benchmark — or How I Stopped Cheating and Kept Winning
 
 > *"It was never the UB. It was the engineering all along."*
 
-Measured on an i9-10900KF: server on 4 CPUs (two cores, hyperthreads included), busy-polling `wrk` on 8 others, loopback,
-every request carrying a browser's headers, plaintext pipelined 16 deep. The desktop it ran on has other things to do, so nobody gets judged
-on one lucky run: twelve rounds, every server once a round, order rotated. The lead is the median of Tachyon's per-round ratio
-against each rival, then how many of the twelve rounds Tachyon took. Tachyon's own numbers are millions of requests per second:
+The numbers come from [Vacuum](https://hpcl.io/vacuum), round
+[VAC-20261210-195553](https://github.com/HPCL-IO/VACUUM/blob/main/results/20261210-195553.json): ten servers on an
+8 vCPU EPYC 9354 under KVM, Linux 6.8, every one built from its public repo at a pinned commit, this one included.
+The server gets one core, `wrk` gets five others, and the score is **VRPS**: 256 × requests ÷ busy core-seconds, what
+the server would answer on 256 cores if every one did what this one does. Browser headers, plaintext pipelined 16
+deep, three runs a cell.
 
-| Test      | Connections | Tachyon, best (median) | vs faf         | vs libreactor  | vs pico.v      | vs viltrum     |
-|-----------|-------------|------------------------|----------------|----------------|----------------|----------------|
-| plaintext | 16          | 8.85 (7.71)            | **+41%** 12/12 | **+38%** 12/12 | **+49%** 12/12 | **2.3×** 12/12 |
-| plaintext | 64          | 9.76 (8.70)            | **+6%** 9/12   | **+8%** 11/12  | **+20%** 12/12 | **2.1×** 12/12 |
-| plaintext | 256         | 9.94 (9.52)            | **+4%** 8/12   | **+12%** 12/12 | **+31%** 12/12 | **2.2×** 12/12 |
-| plaintext | 1024        | 7.23 (5.93)            | **+11%** 9/12  | **+22%** 11/12 | **+32%** 12/12 | **2.0×** 12/12 |
-| json      | 16          | 0.82 (0.60)            | —              | **+25%** 9/12  | **+24%** 12/12 | **+41%** 12/12 |
-| json      | 64          | 0.82 (0.71)            | —              | **+12%** 9/12  | **+26%** 9/12  | **+17%** 11/12 |
+| Test      | Tachyon       | Runner-up        | Lead     | Tachyon's slowest run vs the runner-up's fastest |
+|-----------|---------------|------------------|----------|--------------------------------------------------|
+| plaintext | **472M VRPS** | FaF, 422M        | **+12%** | 456M vs 429M                                     |
+| json      | **35.0M VRPS**| Valk, 32.6M      | **+7%**  | 34.4M vs 32.9M                                   |
 
-Four server CPUs, so that's 4 to 256 connections a CPU.
+Every cell of the round, Tachyon against whoever came second in it:
 
-Runs one after another still catch different minutes of a busy desktop, so the close calls went to a rematch where they can't:
-two servers at once, one core (two hyperthreads) each, each with its own `wrk` on four more CPUs and its own network namespace,
-trading cores every round. Half the CPUs, so half the connections. Tachyon's lead, median of the rounds, and rounds taken:
+| Test      | Connections a core | One core           | Two cores          |
+|-----------|--------------------|--------------------|--------------------|
+| plaintext | 16                 | **+13%** vs FaF    | −2.5% vs FaF       |
+| plaintext | 64                 | **+6%** vs FaF     | **+4%** vs FaF     |
+| plaintext | 256                | **+16%** vs FaF    | **+4%** vs FaF     |
+| json      | 16                 | **+13%** vs viltrum| **+12%** vs viltrum|
+| json      | 64                 | **+12%** vs Valk   | **+11%** vs Valk   |
+| json      | 256                | **+7%** vs Valk    | **+7%** vs Valk    |
 
-| Test      | Connections | vs faf         | vs libreactor  | vs pico.v | vs viltrum |
-|-----------|-------------|----------------|----------------|-----------|------------|
-| plaintext | 8           | **+41%**       | **+49%**       | **+66%**  | **2.2×**   |
-| plaintext | 32          | **+12%** 14/14 | **+14%**       | **+26%**  | **2.1×**   |
-| plaintext | 128         | **+9%** 19/20  | **+18%**       | **+29%**  | **2.2×**   |
-| plaintext | 512         | **+4%** 18/20  | **+27%**       | **+43%**  | **2.3×**   |
-| json      | 8           | —              | **+19%** 15/16 | **+22%**  | **+35%**   |
-| json      | 32          | —              | **+13%** 16/16 | **+20%**  | **+23%**   |
+FaF keeps one cell: two cores, 16 connections each, by 2.5%, inside the runs' spread. Noted.
 
-The cells without a count are ten rounds each and weren't close enough to need more.
-Past a hundred connections a core, everybody is mostly waiting on the kernel's TCP stack and on `wrk`, so the gaps shrink.
-They don't flip: faf took 3 rounds out of 54 in the rematch.
+Behind the `/json` row: 276 user-space cycles a request, where the next best server in the round spends 1,235, and one
+system call per 140 requests. FaF has no `/json`. The rest, from cycles per request to a perf profile of every entry, is
+on the [datasheet](https://hpcl.io/vacuum).
 
-The faf example has no `/json`. Its threads pin themselves to CPUs 0..N, so in the rematch they pin to the CPUs they're
-given instead. Nothing else changed. faf used to keep the 1024 row. Not anymore.
+The 0.2 races on an i9 desktop are in this file's history. They were won too.
 
 ### Stability?
 Stable Rust 1.100.1, pinned. No nightly, no `#![feature]`.
@@ -70,7 +65,7 @@ Stable Rust 1.100.1, pinned. No nightly, no `#![feature]`.
   wait in line. These don't.)
 - Those sends go out grouped by the CPU each client's packets arrive on. On loopback that's the client's own thread, so
   it wakes up once for a pile of answers instead of once for every few. Every wake-up is an interrupt from our core to its
-  core, and under a hypervisor every interrupt is a trip out of the guest that nobody's profiler sees. Fewer trips, 7%
+  core, and under a hypervisor every interrupt is a trip out of the guest that nobody's profiler sees. Fewer trips, 10%
   more requests on the same core, a `getsockopt` per connection every few seconds to pay for it.
 - 32 receive buffers per worker to start with, doubled whenever receives find none free.
 - The parser reads the request line first, then finds the blank line and any `Connection` header in one pass, 32 bytes
@@ -112,8 +107,8 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-- **`Request`** borrows the receive buffer: method, path, query, `param`, `header`, `headers`, body. Nothing is copied,
-  and a header is looked for only when you ask for it.
+- **`Request`** borrows the receive buffer: method, path, query, `param`, `header`, `headers`, body. Nothing is copied
+  or decoded (a `param` comes back still percent-encoded), and a header is looked for only when you ask for it.
 - **`Response`** writes straight into the bytes the kernel sends: `status`, `header`, `close`, then one body: `text`,
   `html`, `json`, `send`, `body_with` for a body you write yourself, `empty`, `redirect`. Server, Date, Content-Type
   and Content-Length are filled in for you, the length too when the body is written in place.
@@ -123,6 +118,10 @@ fn main() -> std::io::Result<()> {
 - **The boring parts** are done before the handler runs: keep-alive, pipelining, requests cut across packets,
   `Connection: close`, HTTP/1.0, `HEAD`, `Expect: 100-continue`, bodies up to 1 MB, and a 400, 413, 431 or 501 with
   the door closed behind it for whatever doesn't parse.
+
+`run` returns only if a worker can't get going: the port is taken, or io_uring is missing or forbidden. Docker's
+default seccomp profile forbids it, so a container needs one that doesn't: `--security-opt seccomp=sec.json` with the
+profile in this repo, or `privileged: true` as `docker-compose.yaml` has it.
 
 The handler runs on the worker that received the request, between two trips into the kernel, so it should compute and
 answer, not wait. A database call or a file read belongs on threads of your own. Not here yet: TLS (put a proxy in
@@ -167,8 +166,9 @@ There used to be some. The new core needed the cycles.
 
 ## 🏆 Disclaimer
 
-Tachyon is no longer a conceptual art piece. It builds on stable, survives garbage and wins every row above, against everyone in it.
-Found something faster? Open an issue with numbers. We'll wait. Not long, though.
+Tachyon is no longer a conceptual art piece. It builds on stable, survives garbage, ships as a library and takes both
+tests in Vacuum against nine other servers. Found something faster? Send it to [Vacuum](https://github.com/HPCL-IO/VACUUM)
+as a pull request. We'll wait. Not long, though.
 
 ---
 

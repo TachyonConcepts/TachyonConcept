@@ -16,7 +16,7 @@
 //!             (b"GET" | b"HEAD", b"/") => res.text("Hello, World!"),
 //!             (b"GET", b"/hello") => {
 //!                 let name = req.param("name").unwrap_or(b"stranger");
-//!                 res.header("Cache-Control", "no-store").html(name)
+//!                 res.header("Cache-Control", "no-store").text(name)
 //!             }
 //!             _ => res.status(Status::NOT_FOUND).text("nothing here"),
 //!         }

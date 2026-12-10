@@ -52,8 +52,17 @@ fn main() -> std::io::Result<()> {
                 res.header("Cache-Control", "no-store");
                 res.body_with(b"text/html; charset=utf-8", |out| {
                     out.extend_from_slice(b"<h1>Hello, ");
-                    // a real app escapes this; the example trusts you
-                    out.extend_from_slice(name);
+                    // whatever's in the query goes out as text, not markup
+                    for &b in name {
+                        match b {
+                            b'<' => out.extend_from_slice(b"&lt;"),
+                            b'>' => out.extend_from_slice(b"&gt;"),
+                            b'&' => out.extend_from_slice(b"&amp;"),
+                            b'"' => out.extend_from_slice(b"&quot;"),
+                            b'\'' => out.extend_from_slice(b"&#39;"),
+                            _ => out.push(b),
+                        }
+                    }
                     out.extend_from_slice(b"!</h1>");
                 });
             }

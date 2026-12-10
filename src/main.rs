@@ -50,12 +50,11 @@ fn handler(req: &Request, res: &mut Response) {
     }
 }
 
-fn main() {
+fn main() -> std::io::Result<()> {
     bootstrap_logs();
     Server::new("0.0.0.0:8080")
         .set_uring_size(4096)
         // .set_workers(1) // TACHYON_WORKERS=1 does the same without a rebuild
         .build()
         .run(handler)
-        .unwrap();
 }
