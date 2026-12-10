@@ -12,6 +12,7 @@ use std::{io, net::TcpListener};
 pub const OP_ACCEPT: u64 = 0xA;
 pub const OP_RECV: u64 = 0xCCA;
 pub const OP_SEND: u64 = 0xCCC;
+pub const OP_SEND_NOW: u64 = 0xCCD;
 pub const OP_SHUTDOWN: u64 = 0xDEAD;
 pub const OP_CLOSE: u64 = 0xF1;
 

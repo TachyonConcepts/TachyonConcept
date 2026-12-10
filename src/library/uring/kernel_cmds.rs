@@ -60,6 +60,20 @@ pub fn send(conn: Conn, data: *const u8, len: u32, user_data: u64) -> Entry {
 
 /// Shuts a connection down both ways, which also ends its receive.
 /// Only a failure comes back.
+/// A send that never waits: whatever the socket won't take right now comes
+/// back as a short count or EAGAIN instead of sitting in the kernel, so the
+/// memory it points at is free again as soon as the submit returns.
+#[inline(always)]
+pub fn send_now(conn: Conn, data: *const u8, len: u32, user_data: u64) -> Entry {
+    target!(
+        conn,
+        Send(data, len)
+            .flags(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT)
+            .build()
+            .user_data(user_data)
+    )
+}
+
 #[inline(always)]
 pub fn shutdown(conn: Conn, user_data: u64) -> Entry {
     target!(

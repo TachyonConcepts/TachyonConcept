@@ -63,15 +63,70 @@ Stable Rust 1.100.1, pinned. No nightly, no `#![feature]`.
 ## 🧬 How it's built
 
 - One io_uring per core: multishot accept, multishot receive into a ring of provided buffers.
-- Answers leave with a plain `send` out of one hot buffer per worker. A buffer per connection looked clever until there were a few hundred of them.
-  Batching every send through the ring looked clever too, and lost 5%. A system call is cheaper than an SQE here. We checked twice.
-- Every worker has a file table of its own, so the kernel finds a socket without touching a shared reference count.
-- 32 receive buffers per worker, not 128. The kernel hands out 20 completions a trip; every buffer past that just goes cold.
-- The parser reads the request line first, then looks for the blank line 32 bytes at a time.
+- Every connection's answers go one after another into one hot buffer per worker, and one trip into the kernel hands it a
+  send for each, sends told never to wait. Each one is done before the trip returns, so the buffer is free again at once.
+  One system call a loop instead of one per connection. On a host where every system call pays for Spectre, that's the
+  difference between second place and first. (This page used to say a system call beats an SQE. It did, for SQEs that
+  wait in line. These don't.)
+- Those sends go out grouped by the CPU each client's packets arrive on. On loopback that's the client's own thread, so
+  it wakes up once for a pile of answers instead of once for every few. Every wake-up is an interrupt from our core to its
+  core, and under a hypervisor every interrupt is a trip out of the guest that nobody's profiler sees. Fewer trips, 7%
+  more requests on the same core, a `getsockopt` per connection every few seconds to pay for it.
+- 32 receive buffers per worker to start with, doubled whenever receives find none free.
+- The parser reads the request line first, then finds the blank line and any `Connection` header in one pass, 32 bytes
+  at a time. `keep-alive` and `close` are three compares; anything fancier takes the long way.
+- Responses are written straight into the send buffer, one bounds check for the whole head, copies of known sizes
+  done as two loads and two stores instead of a call to `memcpy`.
 - While one completion is parsed, the next one's connection and bytes are already on their way into L1.
-- A worker that runs out of work spins on the ring's flag for a hundred microseconds before it sleeps. Waking a thread up costs more than a request.
-  The budget is time, not `pause`s: a `pause` takes 3 ns on one chip and 60 on the next, so every worker clocks its own first.
+- A worker that runs out of work watches the ring's flag for a hundred microseconds before it sleeps. Waking a thread up
+  costs more than a request. The budget is time read off the TSC, and there's no `pause` in the loop: under a hypervisor,
+  enough `pause`s in a row are another trip out of the guest.
 - Requests split across packets, pipelining, POST bodies and plain garbage are all handled. The old core hung on a request cut in two. We don't talk about the old core.
+
+---
+
+## 🧰 Using it
+
+Tachyon is a library now, not just a benchmark with a binary attached. The benchmark binary is forty lines on the same
+public API as everything else. No back doors.
+
+```toml
+[dependencies]
+tachyon_server = "0.3"
+```
+
+```rust
+use tachyon_server::{Request, Response, Server, Status};
+
+fn main() -> std::io::Result<()> {
+    Server::new("0.0.0.0:8080").run(|req: &Request, res: &mut Response| {
+        match (req.method(), req.path()) {
+            (b"GET" | b"HEAD", b"/") => res.text("Hello, World!"),
+            (b"GET", b"/hello") => {
+                let name = req.param("name").unwrap_or(b"stranger");
+                res.header("Cache-Control", "no-store").text(name)
+            }
+            _ => res.status(Status::NOT_FOUND).text("nothing here"),
+        }
+    })
+}
+```
+
+- **`Request`** borrows the receive buffer: method, path, query, `param`, `header`, `headers`, body. Nothing is copied,
+  and a header is looked for only when you ask for it.
+- **`Response`** writes straight into the bytes the kernel sends: `status`, `header`, `close`, then one body: `text`,
+  `html`, `json`, `send`, `body_with` for a body you write yourself, `empty`, `redirect`. Server, Date, Content-Type
+  and Content-Length are filled in for you, the length too when the body is written in place.
+- **JSON** comes from [Tachyon JSON](https://github.com/TachyonConcepts/TachyonJson), re-exported: implement `Encode`
+  or use `json!`, and `res.json(&value)` serializes into the response, not into a buffer that gets copied.
+- **State** goes in through an `Arc`: every worker holds a clone of the handler. See [`examples/hello.rs`](examples/hello.rs).
+- **The boring parts** are done before the handler runs: keep-alive, pipelining, requests cut across packets,
+  `Connection: close`, HTTP/1.0, `HEAD`, `Expect: 100-continue`, bodies up to 1 MB, and a 400, 413, 431 or 501 with
+  the door closed behind it for whatever doesn't parse.
+
+The handler runs on the worker that received the request, between two trips into the kernel, so it should compute and
+answer, not wait. A database call or a file read belongs on threads of your own. Not here yet: TLS (put a proxy in
+front), HTTP/2, chunked request bodies, streaming responses.
 
 ---
 
@@ -97,7 +152,7 @@ Its Eldritch compiler errors have been closed. So have its TCP connections to Ct
 
 ## ⚠️ Requirements
 
-- Linux 6+ with `io_uring`.
+- Linux 6.1+ with `io_uring`.
 - A CPU with AVX2.
 - A load generator that can keep up. Good luck.
 - `perf`, if you want to see where the time goes. There isn't much of it.
@@ -145,13 +200,15 @@ Knobs, all optional:
 | Variable          | Default   | What it does                                                 |
 |-------------------|-----------|--------------------------------------------------------------|
 | `TACHYON_WORKERS` | every CPU | Worker threads, one ring and one core each                   |
-| `TACHYON_SEND`    | `direct`  | `ring` sends everything through io_uring instead             |
+| `TACHYON_SEND`    | `batch`   | `direct` sends with a system call each, `ring` queues them   |
+| `TACHYON_SORT`    | `1`       | `0` sends in arrival order, not grouped by client CPU        |
 | `TACHYON_RING`    | `defer`   | `coop` or `plain` skip the newer ring setup flags            |
-| `TACHYON_FIXED`   | `1`       | `0` turns off registered files (only matters with `ring`)    |
+| `TACHYON_FIXED`   | `0`       | `1` turns on registered files (not with `direct`)            |
 | `TACHYON_BUFS`    | `32`      | Receive buffers a worker starts with, 4 KB each              |
 | `TACHYON_BUFS_MAX`| `4096`    | Most it doubles up to when receives keep finding none free   |
 | `TACHYON_ENTRIES` | `4096`    | Submission queue size, the completion queue gets 8x          |
 | `TACHYON_SPIN`    | `100`     | Microseconds to wait for work before sleeping, `0` to sleep  |
+| `TACHYON_PAUSE`   | `0`       | `1` puts a `pause` in that wait, for bare metal              |
 
 ---
 

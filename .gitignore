@@ -1,6 +1,8 @@
 *
 !src/
 !src/**
+!examples/
+!examples/**
 !.dockerignore
 !.gitignore
 !Cargo.lock
