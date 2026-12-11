@@ -11,36 +11,36 @@ by undefined behavior. Then it grew up, and growing up made it faster.
 > *"It was never the UB. It was the engineering all along."*
 
 The numbers come from [Vacuum](https://hpcl.io/vacuum), round
-[VAC-20261211-002912](https://github.com/HPCL-IO/VACUUM/blob/main/results/20261211-002912.json): ten servers on an
+[VAC-20261211-021418](https://github.com/HPCL-IO/VACUUM/blob/main/results/20261211-021418.json): ten servers on an
 8 vCPU EPYC 9354 under KVM, Linux 6.8, every one built from its public repo at a pinned commit, this one included.
 The server gets one or two cores, `wrk` gets the rest, and the score is **VRPS**: 256 × requests ÷ busy core-seconds,
 what the server would answer on 256 cores if every one did what these do. Browser headers, plaintext pipelined 16
-deep, three runs a cell, taken in rounds across all ten servers.
+deep, five runs a cell, taken in rounds across all ten servers.
 
 | Test      | Cores | Tachyon        | Runner-up    | Lead      | Cycles a request, Tachyon vs runner-up |
 |-----------|-------|----------------|--------------|-----------|----------------------------------------|
-| plaintext | 1     | **456M VRPS**  | FaF, 449M    | +2%       | 2,111 vs 2,421                         |
-| plaintext | 2     | **491M VRPS**  | FaF, 430M    | **+14%**  | 1,956 vs 2,284                         |
-| json      | 1     | **35.0M VRPS** | Valk, 31.2M  | **+12%**  | 26,306 vs 32,206                       |
-| json      | 2     | **36.5M VRPS** | Valk, 30.7M  | **+19%**  | 27,503 vs 30,286                       |
+| plaintext | 1     | **454M VRPS**  | FaF, 427M    | **+6%**   | 2,124 vs 2,311                         |
+| plaintext | 2     | **477M VRPS**  | FaF, 431M    | **+11%**  | 2,022 vs 2,365                         |
+| json      | 1     | **34.2M VRPS** | Valk, 30.7M  | **+11%**  | 27,473 vs 31,836                       |
+| json      | 2     | **36.2M VRPS** | Valk, 30.7M  | **+18%**  | 26,934 vs 30,626                       |
 
 Every cell of the round, Tachyon against whoever came second in it:
 
-| Test      | Connections a core | One core           | Two cores          |
-|-----------|--------------------|--------------------|--------------------|
-| plaintext | 16                 | **+7%** vs FaF     | **+5%** vs FaF     |
-| plaintext | 64                 | **+7%** vs FaF     | **+14%** vs FaF    |
-| plaintext | 256                | +0.5% vs FaF       | **+14%** vs FaF    |
-| json      | 16                 | **+20%** vs viltrum| **+14%** vs Valk   |
-| json      | 64                 | **+13%** vs Valk   | **+22%** vs Valk   |
-| json      | 256                | **+12%** vs Valk   | **+16%** vs Valk   |
+| Test      | Connections a core | One core           | Two cores              |
+|-----------|--------------------|--------------------|------------------------|
+| plaintext | 16                 | **+11%** vs FaF    | **+4%** vs FaF         |
+| plaintext | 64                 | **+10%** vs FaF    | **+9%** vs FaF         |
+| plaintext | 256                | **+6%** vs FaF     | **+12%** vs FaF        |
+| json      | 16                 | **+15%** vs Valk   | **+14%** vs libreactor |
+| json      | 64                 | **+9%** vs Valk    | **+21%** vs Valk       |
+| json      | 256                | **+11%** vs Valk   | **+16%** vs Valk       |
 
-Twelve cells, twelve firsts. Last round FaF kept one; this round it keeps none. The thin one is plaintext on one core
-at 256 connections, where FaF's three runs spread from 414M to 479M and Tachyon still spends 15% fewer cycles a
-request. On one core FaF's best cell comes within 2%; on two it's 14% behind.
+Twelve cells, twelve firsts, on five runs a cell now instead of three. The round before had one thin cell, plaintext on
+one core at 256 connections, inside FaF's own run-to-run spread. Five runs later it's 6% clear, at 8% fewer cycles a
+request. The narrowest lead left is plaintext on two cores at 16 connections a core: 4%.
 
-Behind the `/json` rows: 285 user-space cycles a request, where the next best server in the round spends 1,195, and
-one system call per 180 requests. FaF has no `/json`. The rest, from cycles per request to a perf profile of every
+Behind the `/json` rows: 274 user-space cycles a request, where the next best server in the round spends 1,205, and
+one system call per 185 requests. FaF has no `/json`. The rest, from cycles per request to a perf profile of every
 entry, is on the [datasheet](https://hpcl.io/vacuum).
 
 The 0.2 races on an i9 desktop are in this file's history. They were won too.
