@@ -97,11 +97,8 @@ public API as everything else. No back doors.
 
 ```toml
 [dependencies]
-tachyon_server = { git = "https://github.com/TachyonConcepts/TachyonConcept" }
+tachyon_server = "0.3"
 ```
-
-crates.io still carries 0.2, from before the library. Until 0.3 lands there, take it from git, or pin a commit with
-`rev = "..."`.
 
 ```rust
 use tachyon_server::{Request, Response, Server, Status};
