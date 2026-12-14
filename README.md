@@ -176,8 +176,8 @@ There used to be some. The new core needed the cycles.
 
 ## 🏆 Disclaimer
 
-Tachyon is no longer a conceptual art piece. It builds on stable, survives garbage, ships as a library and takes all
-twelve cells of Vacuum against nine other servers. Found something faster? Send it to [Vacuum](https://github.com/HPCL-IO/VACUUM)
+Tachyon is no longer a conceptual art piece. It builds on stable, survives garbage, ships as a library and leads
+every test in Vacuum against nine other servers. Found something faster? Send it to [Vacuum](https://github.com/HPCL-IO/VACUUM)
 as a pull request. We'll wait. Not long, though.
 
 ---
